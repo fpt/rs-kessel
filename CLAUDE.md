@@ -98,14 +98,26 @@ The split follows the PS1's, and the board's:
   words*. The picture always comes from running them, never from the engine's
   own idea of what it drew, so the PC shows what the board would.
 
+**Where this is going** (`docs/accelerator_design.md`, agreed 2026-12-10, not
+yet implemented): there is more than one GPU now, so the console stops speaking
+one GPU's words. The engine will call an `Accelerator` trait; a **backend**
+crate per GPU owns that GPU's words, memory map, formats, limits and software
+model. Until those steps land the code is as described here — but do not add
+new GPU knowledge to `gte`, `scene3d` or the VM. Put it where a backend will be.
+
 Decisions that should not be re-litigated:
 
-- **The rasterizer is a port of `raster.py` and `gpu_model.py`, and stays
-  one.** Those are the rule in tang-verilog — they produce the RTL's CRC bit
-  for bit — and `crates/3d/tests/parity.rs` pins a scene to the CRC the model
-  computed from the same words. Every odd-looking integer step (the 17-bit
-  reciprocal mantissa, the wrapping 32-bit accumulators, the top-left rule)
-  mirrors one of theirs. A cleaner version is a picture a pixel off the board's.
+- **A GPU's rasterizer is a port of that GPU's reference model, and stays
+  one — in its backend, not in the engine.** For tang-verilog the rule is
+  `raster.py` and `gpu_model.py` — they produce the RTL's CRC bit for bit —
+  and `crates/3d/tests/parity.rs` pins a scene to the CRC the model computed
+  from the same words. Every odd-looking integer step (the 17-bit reciprocal
+  mantissa, the wrapping 32-bit accumulators, the top-left rule) mirrors one of
+  theirs. A cleaner version is a picture a pixel off the board's. Today that
+  port is `crates/3d/src/raster.rs`; it moves to the tang backend crate
+  unchanged, and from there to the GPU's own repository, where the
+  specification, the model and the port change together. Keeping it a port is
+  then the backend's contract rather than the console's upkeep.
 - **Integers only, `no_std`, no dependencies.** A float pipeline rounds
   differently on the PC and the RP2350, and a scene that drifts by a pixel
   between the agent's machine and the board is exactly the plausibly-wrong
@@ -114,10 +126,19 @@ Decisions that should not be re-litigated:
   build script. `cargo build -p kessel-3d --target thumbv8m.main-none-eabihf`
   is the check.
 - **The 2D API is an overlay**, drawn by the ordinary 2D rasterizer into the
-  index framebuffer and sent over the scene as `FILL_RECT` runs. The GPU draws a
-  scene at `END_SCENE` and forbids 2D commands inside one, so "3D under, 2D
-  over" is its rule first. `cls` sets the scene's clear colour; the 2D lighting
-  ops do nothing (the GPU has no light layer).
+  index framebuffer and laid over the finished scene: "3D under, 2D over",
+  whatever order the calls came in. `cls` sets the scene's clear colour; the 2D
+  lighting ops do nothing (a 3D scene lights itself).
+  *How* it gets over the scene is not part of the decision. Today it is sent as
+  `FILL_RECT` runs, which needs a GPU with 2D commands. It becomes a **masked
+  texture the console updates** (the index layer is the pixels, `drawn` is the
+  mask) drawn as quads after the scene's triangles — so a GPU needs only
+  rewritable textures and transparent textured triangles, nothing 2D.
+- **Transparency is the console's to state, in either form** — keyed (palette
+  entries: a sprite's nibble 0) or masked (a bit per pixel: the overlay). A
+  backend converts to whatever one mechanism its GPU has. Do not bend a
+  console-side layer to a device's form (giving up a palette entry, reserving
+  a colour) to save the backend a conversion.
 - **A texture is a sprite** whose sides are powers of two. A multi-tile sprite
   is stored row-major, which *is* the GPU's 4bpp block order, so its tiles
   upload unchanged. The palette is the CLUT with entries `16k` forced to
