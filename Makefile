@@ -1,5 +1,5 @@
 .PHONY: help build build-headless install uninstall test fmt fmt-fix clean play mcp \
-        android android-install android-test android-deps
+        android android-install android-test android-deps firmware firmware-flash
 
 # Install location (override with: make install PREFIX=/usr/local)
 PREFIX ?= $(HOME)
@@ -23,6 +23,9 @@ help:
 	@echo "  make android         - Build the Android APK (debug)"
 	@echo "  make android-install - Build and install onto a connected device"
 	@echo "  make android-test    - Run the Android unit tests"
+	@echo ""
+	@echo "  make firmware        - Build the RP2350 host firmware and pack it to UF2"
+	@echo "  make firmware-flash  - ...and copy it to a Pico 2 held in BOOTSEL (\$$PICO_DRIVE)"
 	@echo ""
 
 build:
@@ -96,7 +99,29 @@ android-install:
 android-test:
 	@cd android && ./gradlew testDebugUnitTest
 
+# --- RP2350 host firmware --------------------------------------------------
+#
+# firmware/ is its own workspace (it only builds for the RP2350), and
+# kessel-uf2 packs the ELF for the BOOTSEL drive, refusing an image the boot
+# ROM would not run. Needs only `rustup target add thumbv8m.main-none-eabihf`:
+# no Pico SDK, no picotool, no arm-none-eabi-gcc.
+
+FW_ELF := firmware/target/thumbv8m.main-none-eabihf/release/kessel-firmware
+FW_UF2 := firmware/target/kessel-firmware.uf2
+PICO_DRIVE ?= /Volumes/RP2350
+
+firmware:
+	@cd firmware && cargo build --release
+	@cd crates && cargo run -q --release -p kessel-uf2 --bin elf2uf2 -- ../$(FW_ELF) ../$(FW_UF2)
+
+# The boot ROM reboots into the image once the copy finishes.
+firmware-flash: firmware
+	@test -d "$(PICO_DRIVE)" || { echo "No $(PICO_DRIVE): hold BOOTSEL while plugging in the Pico 2 (or set PICO_DRIVE)"; exit 1; }
+	@cp $(FW_UF2) "$(PICO_DRIVE)/"
+	@echo "✅ Copied $(FW_UF2) to $(PICO_DRIVE)"
+
 clean:
 	@cd crates && cargo clean
+	@cd firmware && cargo clean
 	@cd android && ./gradlew clean 2>/dev/null || true
 	@echo "Cleaned."

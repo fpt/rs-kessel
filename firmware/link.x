@@ -1,0 +1,73 @@
+/* RP2350 (Pico 2) memory map for an image that runs from flash (XIP).
+ *
+ * The boot ROM looks for a block holding an IMAGE_DEF in the first 4 KB of
+ * flash; without one it ignores the image and comes back as the BOOTSEL drive.
+ * The IMAGE_DEF here has no VECTOR_TABLE item, so the ROM takes the vector
+ * table from the start of the image: the table goes first, the block right
+ * after it. kessel-uf2 refuses a flash image whose first 4 KB has no block.
+ */
+
+MEMORY
+{
+    FLASH : ORIGIN = 0x10000000, LENGTH = 4M     /* Pico 2: 4 MB QSPI */
+    RAM   : ORIGIN = 0x20000000, LENGTH = 512K   /* SRAM0-7, striped */
+}
+
+ENTRY(reset);
+EXTERN(VECTORS);
+EXTERN(IMAGE_DEF);
+
+/* Full descending stack from the top of the striped SRAM. */
+__stack_top = ORIGIN(RAM) + LENGTH(RAM);
+
+SECTIONS
+{
+    .vector_table ORIGIN(FLASH) :
+    {
+        LONG(__stack_top);
+        KEEP(*(.vector_table));
+    } > FLASH
+
+    .start_block : ALIGN(4)
+    {
+        KEEP(*(.start_block));
+    } > FLASH
+
+    ASSERT(ADDR(.start_block) + SIZEOF(.start_block) <= ORIGIN(FLASH) + 4096,
+           "the IMAGE_DEF block must lie in the first 4 KB of flash")
+
+    .text : ALIGN(4)
+    {
+        *(.text .text.*);
+    } > FLASH
+
+    .rodata : ALIGN(4)
+    {
+        *(.rodata .rodata.*);
+        . = ALIGN(4);
+    } > FLASH
+
+    .data : ALIGN(4)
+    {
+        __sdata = .;
+        *(.data .data.*);
+        . = ALIGN(4);
+        __edata = .;
+    } > RAM AT > FLASH
+    __sidata = LOADADDR(.data);
+
+    .bss (NOLOAD) : ALIGN(4)
+    {
+        __sbss = .;
+        *(.bss .bss.*);
+        *(COMMON);
+        . = ALIGN(4);
+        __ebss = .;
+    } > RAM
+
+    /DISCARD/ :
+    {
+        *(.ARM.exidx .ARM.exidx.*);
+        *(.ARM.extab.*);
+    }
+}

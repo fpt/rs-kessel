@@ -1,0 +1,31 @@
+[package]
+name = "kessel-firmware"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Kessel's host firmware for the RP2350 (Pico 2): no_std, dependency-free, packed to UF2 by kessel-uf2."
+publish = false
+
+# Its own workspace, not a member of crates/: it only builds for
+# thumbv8m.main-none-eabihf (.cargo/config.toml), and `cargo test` over the
+# workspace would try to build it for the PC, where no_main has no entry point.
+[workspace]
+
+[dependencies]
+
+[[bin]]
+name = "kessel-firmware"
+test = false
+bench = false
+
+# A panic has nowhere to unwind to on the board.
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = true   # symbols stay in the ELF for a debugger; the UF2 carries only the loaded bytes

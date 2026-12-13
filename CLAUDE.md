@@ -11,9 +11,10 @@ A tiny fantasy console, shipped three ways from one VM:
 - **The Android app** (`android/`) — a plain-Kotlin player for the games bundled
   in `games/`, over the same VM compiled to a `.so`.
 
-- **Rust**: workspace in `crates/`, five members — `vm` (`kessel-vm`),
-  `audio` (`kessel-audio`), `3d` (`kessel-3d`), `cli` (`kessel`), and `ffi`
-  (`kessel-ffi`)
+- **Rust**: workspace in `crates/`, six members — `vm` (`kessel-vm`),
+  `audio` (`kessel-audio`), `3d` (`kessel-3d`), `cli` (`kessel`), `ffi`
+  (`kessel-ffi`), and `uf2` (`kessel-uf2`). `firmware/` is a separate
+  workspace: it only builds for the RP2350
 - **Platforms**: macOS, Windows, Linux, Android. `kessel mcp` is headless-safe.
 
 ## Architecture
@@ -628,6 +629,29 @@ the six commands, and `end_frame`, which builds the words — scene, then overla
 runs, then `SWAP` — and runs them. `Devices::end_frame` is called by
 `Vm::run_frame` and after the reset vector.
 
+### `firmware/` and `crates/uf2` — the RP2350 host
+
+`firmware/` (`kessel-firmware`) is the program the Pico 2 on the rp-harness
+runs: `no_std`, `no_main`, **no dependencies** — no Pico SDK, no HAL, no
+picotool. Today it only proves the image boots (it blinks GP25); clocks, then
+HSTX to xa-pico-gpu, then the VM come next. `make firmware` builds it and
+`kessel-uf2`'s `elf2uf2` packs the ELF for the BOOTSEL drive.
+
+Three things there are load-bearing:
+
+- **The boot ROM runs nothing without an IMAGE_DEF block in the first 4 KB.**
+  `link.x` puts the vector table first and the block right after it (the block
+  has no VECTOR_TABLE item, so the ROM takes the table at the image's start),
+  and asserts the 4 KB bound at link time.
+- **`elf2uf2` refuses a UF2 that would copy and then not run**: no block, a
+  block for the wrong CPU or security, or `.data` linked into RAM without
+  `AT > FLASH`. Each of those copies to the drive without complaint and
+  leaves the board in BOOTSEL — the plausibly-wrong failure, on hardware.
+  It packs `p_paddr`, not `p_vaddr`, for the same `.data` reason.
+- **Its own workspace, not a member of `crates/`.** `cargo test` over
+  `crates/` builds for the PC, where a `no_main` binary has no entry point.
+  `kessel-uf2` is the opposite: a host tool, and a member.
+
 ### `crates/ffi` — `kessel-ffi`
 
 The console's play surface for hosts that are not Rust. `VmPlayer` only: load,
@@ -837,6 +861,9 @@ cd crates && cargo build --release --no-default-features   # headless
 ./crates/target/release/kessel shot games/outrun.lua -o /tmp/outrun.png
 ./crates/target/release/kessel shot games/gates.lua --words /tmp/gates.words   # + FRAME_CRC
 
+make firmware          # RP2350 host firmware → firmware/target/kessel-firmware.uf2
+make firmware-flash    # …and copy it to a Pico 2 held in BOOTSEL (PICO_DRIVE=/Volumes/RP2350)
+
 cd crates && cargo run -p kessel-audio --example preview   # → target/audio-preview/*.wav
 ```
 
@@ -851,6 +878,8 @@ kessel/
 ├── crates/audio/       kessel-audio: the synth (host-free, VM-free)
 ├── crates/3d/          kessel-3d: Kessel3D's engine + the 3D GPU rasterizer (no_std)
 ├── crates/cli/         kessel: `mcp` + `play`
+├── crates/uf2/         kessel-uf2: ELF → UF2 for the RP2350, with the boot check
+├── firmware/           kessel-firmware: the RP2350 host (no_std, own workspace)
 ├── games/              sample games / luax reference corpus
 │                     (`rogue.lua` is the lighting example,
 │                     `gates.lua` the Kessel3D one, `demo3d.lua`

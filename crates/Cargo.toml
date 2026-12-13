@@ -5,6 +5,7 @@ members = [
     "audio",
     "cli",
     "ffi",
+    "uf2",
     "vm",
 ]
 
