@@ -24,6 +24,7 @@ use kessel_vm::device::VideoMode;
 use kessel_vm::vm::{RunOutcome, Vm};
 use kessel_xa::{hstx, regs};
 
+use crate::diag;
 use crate::link;
 use crate::rp::{edges, timer};
 
@@ -56,6 +57,9 @@ pub struct App {
     pub frame: u64,
     /// The board has been set up for this run (CONTROL, HSTX, textures).
     started: bool,
+    /// The game turned HSTX on, so `stop` turns it off again: a stopped game
+    /// leaves the link as the C bridge would have it.
+    pub owns_hstx: bool,
     last_vsync: u32,
     pub last: FrameStats,
     /// Frames sent in the last second, measured.
@@ -76,6 +80,7 @@ impl App {
             input: 0,
             frame: 0,
             started: false,
+            owns_hstx: false,
             last_vsync: 0,
             last: FrameStats {
                 tang_words: 0,
@@ -157,6 +162,7 @@ impl App {
         if !self.running || !link::fpga_ready() {
             return;
         }
+        diag::stage(diag::S_TICK);
         let vs = edges::get(edges::VSYNC).rises;
         if self.started && vs == self.last_vsync {
             return;
@@ -192,6 +198,7 @@ impl App {
         }
         if *hstx_hz == 0 {
             *hstx_hz = link::hstx_on(false, HSTX_DIV);
+            self.owns_hstx = true;
         }
         if let Some(vm) = self.vm.as_mut() {
             vm.devices.invalidate_gpu_textures();
@@ -205,6 +212,7 @@ impl App {
     fn frame_once(&mut self) {
         let Some(vm) = self.vm.as_mut() else { return };
         let t0 = timer::now_us();
+        diag::stage(diag::S_RUN);
         vm.run_frame(self.input, kessel_vm::vm::cap());
         if let Some(f) = vm.fault.clone() {
             self.stop(alloc::format!("frame {} faulted: {f}", self.frame));
@@ -216,8 +224,10 @@ impl App {
         };
         let t1 = timer::now_us();
         self.xa.clear();
+        diag::stage(diag::S_XLATE);
         let xa_stats = kessel_xa::translate(scene.words(), &mut self.xa);
         let tang_words = scene.words().len() as u32;
+        diag::stage(diag::S_SEND);
         let (packets, waits) = match self.send() {
             Ok(s) => s,
             Err(e) => {

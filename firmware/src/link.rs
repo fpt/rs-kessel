@@ -9,6 +9,9 @@
 //! - Nothing is driven unless VSYNC rose in the last 100 ms ([`fpga_ready`]):
 //!   an FPGA with no design in it is never driven into.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::diag;
 use crate::rp::{clocks, edges, gpio, rd, resets, timer, wr, SYS_HZ};
 
 pub const HSTX_D0: u32 = 12;
@@ -94,6 +97,10 @@ pub fn spi_init(hz: u32) -> u32 {
     got
 }
 
+/// The SPI clock [`spi_baud`] last set, which bounds how long a transfer
+/// may take.
+static SPI_HZ: AtomicU32 = AtomicU32::new(1_000_000);
+
 /// The Pico SDK's `spi_set_baudrate`, so `freq` reports the same Hz.
 pub fn spi_baud(hz: u32) -> u32 {
     let f = SYS_HZ as u64;
@@ -115,7 +122,9 @@ pub fn spi_baud(hz: u32) -> u32 {
     wr(CPSR, pre as u32);
     let cr0 = rd(CR0) & !(0xFF << 8);
     wr(CR0, cr0 | ((post - 1) as u32) << 8);
-    (f / (pre * post)) as u32
+    let got = (f / (pre * post)) as u32;
+    SPI_HZ.store(got.max(1), Ordering::Relaxed);
+    got
 }
 
 pub fn spi_pins_on() {
@@ -138,10 +147,32 @@ pub fn spi_exchange(tx: &[u8], rx: &mut [u8]) {
     spi_rw(tx, rx)
 }
 
+/// Twice the transfer's time on the wire, plus 10 ms. Past it the SPI block is
+/// not clocking; the transfer is abandoned and counted rather than spun on
+/// forever with USB unpolled.
+fn spi_deadline(n: usize) -> u64 {
+    let hz = SPI_HZ.load(Ordering::Relaxed) as u64;
+    timer::now_us() + 2 * n as u64 * 8 * 1_000_000 / hz + 10_000
+}
+
 fn spi_rw(tx: &[u8], rx: &mut [u8]) {
     let n = tx.len();
     let (mut sent, mut got) = (0, 0);
+    let until = spi_deadline(n);
+    diag::io(diag::IO_SPI);
+    let mut spins = 0u32;
     while got < n {
+        // The clock is read every 256 turns, not every byte, so a 16 MHz
+        // `stream` runs as fast as it did. Bounded by `until`, so it may
+        // feed: a slow `freq` makes a 4 KB transfer take seconds.
+        spins = spins.wrapping_add(1);
+        if spins & 0xff == 0 {
+            diag::feed();
+            if timer::now_us() > until {
+                diag::count(diag::C_SPI_TIMEOUT);
+                break;
+            }
+        }
         // Keep the 8-deep FIFOs busy without overrunning receive.
         if sent < n && sent - got < 8 && rd(SR) & SR_TNF != 0 {
             wr(DR, tx[sent] as u32);
@@ -155,6 +186,7 @@ fn spi_rw(tx: &[u8], rx: &mut [u8]) {
             got += 1;
         }
     }
+    diag::io(diag::IO_NONE);
 }
 
 /// One transaction with CS high (it is active-high), pins already on.
@@ -167,7 +199,13 @@ pub fn spi_txn(tx: &[u8], rx: &mut [u8]) {
 /// Sends without keeping what comes back.
 pub fn spi_send(tx: &[u8]) {
     spi_rw(tx, &mut []);
-    while rd(SR) & SR_BSY != 0 {}
+    let until = timer::now_us() + 10_000;
+    while rd(SR) & SR_BSY != 0 {
+        if timer::now_us() > until {
+            diag::count(diag::C_SPI_TIMEOUT);
+            break;
+        }
+    }
     while rd(SR) & SR_RNE != 0 {
         let _ = rd(DR);
     }
@@ -244,9 +282,25 @@ pub fn hstx_stat() -> u32 {
     rd(HSTX_FIFO)
 }
 
+/// How long the HSTX FIFO may stay full. It drains 8 words in well under a
+/// microsecond while HSTX runs; full for this long means it is not running.
+const HSTX_STUCK_US: u64 = 10_000;
+
+/// Queues a word; drops it (and counts it) if HSTX has stopped draining.
 #[inline(always)]
 pub fn hstx_put(w: u32) {
-    while rd(HSTX_FIFO) & FIFO_FULL != 0 {}
+    if rd(HSTX_FIFO) & FIFO_FULL != 0 {
+        let until = timer::now_us() + HSTX_STUCK_US;
+        diag::io(diag::IO_HSTX);
+        while rd(HSTX_FIFO) & FIFO_FULL != 0 {
+            if timer::now_us() > until {
+                diag::count(diag::C_HSTX_TIMEOUT);
+                diag::io(diag::IO_NONE);
+                return;
+            }
+        }
+        diag::io(diag::IO_NONE);
+    }
     wr(HSTX_FIFO + 4, w);
 }
 
@@ -259,7 +313,13 @@ pub fn hstx_try_put(w: u32) -> bool {
 }
 
 pub fn hstx_wait_empty() {
-    while rd(HSTX_FIFO) & FIFO_EMPTY == 0 {}
+    let until = timer::now_us() + HSTX_STUCK_US;
+    while rd(HSTX_FIFO) & FIFO_EMPTY == 0 {
+        if timer::now_us() > until {
+            diag::count(diag::C_HSTX_TIMEOUT);
+            return;
+        }
+    }
     timer::delay_us(1); // the shift register's last word
 }
 
@@ -274,6 +334,7 @@ pub fn wait_free(free_reg: u8, need: u32, waits: &mut u32) -> (i32, bool) {
             return (fr, true);
         }
         *waits += 1;
+        diag::feed(); // bounded by `until`
         if timer::now_us() > until {
             return (fr, false);
         }

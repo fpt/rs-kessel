@@ -654,7 +654,17 @@ on one USB serial port:
 `rp.rs` (clocks, timer, GPIO, edges, the boot ROM's reboot), `usb.rs` (a
 polled CDC-ACM device), `link.rs` (SPI, HSTX, the harness pins) and `heap.rs`
 (first fit, merging, for `alloc`) are written against the RP2350 datasheet.
-None of it has run on a board yet.
+It runs on the i9+ board with xa-pico-gpu: demo3d on HDMI, and xa's hardware
+scenarios pass through the bridge.
+
+`diag.rs` is how a board that stops answering explains itself. A watchdog
+(fed by USB polling and bounded waits) resets a hung loop; every exception
+and panic records itself and resets the same way; `MSPLIM` turns a stack
+overflow into a fault instead of a corrupted heap. The record — breadcrumb,
+command, fault registers, USB endpoint state and its last events — lives in
+`.uninit` RAM that the reset does not clear, and the next boot's `diag`
+command prints it. The LED is the main loop's heartbeat, not the game's
+state: blinking means the core is alive.
 
 `kessel-vm` builds without `std` for this: default features off, it is
 `vm`, `isa`, `device` and `scene3d` over `alloc` (`prelude.rs`), and
