@@ -130,12 +130,13 @@ Decisions that should not be re-litigated:
   whatever order the calls came in. `cls` sets the scene's clear colour; the 2D
   lighting ops do nothing (a 3D scene lights itself).
   *How* it gets over the scene is not part of the decision. Today it is sent as
-  `FILL_RECT` runs, which needs a GPU with 2D commands. It becomes a **masked
-  texture the console updates** (the index layer is the pixels, `drawn` is the
-  mask) drawn as quads after the scene's triangles — so a GPU needs only
-  rewritable textures and transparent textured triangles, nothing 2D.
-- **Transparency is the console's to state, in either form** — keyed (palette
-  entries: a sprite's nibble 0) or masked (a bit per pixel: the overlay). A
+  `FILL_RECT` runs. It becomes **primitives, N64-style**: every 2D call — on
+  every screen, not only over Kessel3D — is a fill or texture rectangle in the
+  frame's scene, after its triangles (`docs/accelerator_design.md` §4). The
+  VM's index rasterizer stays as the reference a backend's 2D is tested
+  against.
+- **Transparency is the console's to state** — keyed (palette entries: a
+  sprite's nibble 0), and masked (a bit per pixel) once a feature needs it. A
   backend converts to whatever one mechanism its GPU has. Do not bend a
   console-side layer to a device's form (giving up a palette entry, reserving
   a colour) to save the backend a conversion.
