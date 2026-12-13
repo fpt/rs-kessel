@@ -1,0 +1,13 @@
+[package]
+name = "kessel-uf2"
+description = "ELF to UF2 for the RP2350 boot ROM, with the check that the image will boot. Dependency-free, so the firmware needs neither the Pico SDK nor picotool."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[[bin]]
+name = "elf2uf2"
+path = "src/bin/elf2uf2.rs"

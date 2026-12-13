@@ -29,8 +29,12 @@
 //! the ones a board would be sent, so what an agent sees on the PC is what
 //! the FPGA would show.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use kessel_3d::cmd;
-use kessel_3d::{clut_from_palette, Gte, SoftGpu, TexCache};
+#[cfg(feature = "raster")]
+use kessel_3d::SoftGpu;
+use kessel_3d::{clut_from_palette, Gte, TexCache};
 
 /// What a 3D frame cost, reported in the observation record.
 ///
@@ -57,6 +61,7 @@ pub struct Stats3d {
 pub struct Scene3d {
     gte: Gte,
     cache: TexCache,
+    #[cfg(feature = "raster")]
     gpu: SoftGpu,
     /// Which overlay pixels the 2D API drew this frame.
     pub(crate) drawn: Vec<bool>,
@@ -73,6 +78,7 @@ impl Scene3d {
         Scene3d {
             gte: Gte::new(),
             cache: TexCache::default(),
+            #[cfg(feature = "raster")]
             gpu: SoftGpu::new(),
             drawn: vec![false; pixels],
             clear: 0,
@@ -183,22 +189,35 @@ impl Scene3d {
             }
         }
         cmd::swap(&mut self.words);
+        #[cfg(feature = "raster")]
         self.gpu.run(&self.words);
         let g = self.gte.stats();
-        let r = self.gpu.stats();
+        // Without the rasterizer, the GPU's own drops are the board's to
+        // report (its GPU_STATUS error bit); the engine's are still counted.
+        #[cfg(feature = "raster")]
+        let gpu_dropped = {
+            let r = self.gpu.stats();
+            r.scene_dropped + r.tile_dropped
+        };
+        #[cfg(not(feature = "raster"))]
+        let gpu_dropped = 0;
         self.stats = Stats3d {
             tris: g.tris,
             culled: g.culled,
-            dropped: g.dropped + r.scene_dropped + r.tile_dropped,
+            dropped: g.dropped + gpu_dropped,
             bad_meshes: g.bad_meshes,
             tex_overflow: g.tex_overflow,
             words: self.words.len() as u32,
         };
     }
 
-    /// The picture on show: RGB565, 320×240.
+    /// The picture on show: RGB565, 320×240. Empty without `raster`: on a
+    /// board the picture is the GPU's.
     pub fn display(&self) -> &[u16] {
-        self.gpu.display()
+        #[cfg(feature = "raster")]
+        return self.gpu.display();
+        #[cfg(not(feature = "raster"))]
+        &[]
     }
 
     /// The last frame's command words — what a board with the FPGA's 3D GPU

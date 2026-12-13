@@ -5,6 +5,8 @@
 
 use super::device::{Devices, Input, VideoMode};
 use super::isa::Op;
+#[allow(unused_imports)]
+use crate::prelude::*;
 
 /// Flat memory size (64 KiB). `pc` and all addresses are `u16`, so memory
 /// accesses can never be out of range.

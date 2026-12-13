@@ -6,6 +6,8 @@
 //! from the bytes following the opcode; everything else is operand-free and
 //! works on the stacks.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 /// A decoded opcode. The `u8` discriminants are the on-ROM encoding — keep them
 /// stable, the assembler and disassembler both depend on these exact values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

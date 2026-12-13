@@ -1,0 +1,13 @@
+[package]
+name = "kessel-xa"
+description = "Kessel's xa-pico-gpu backend, first stage: tang's frame words translated into xa's, the HSTX packet, and the registers. no_std, dependency-free."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+# Dependency-free and no_std, like kessel-3d: the RP2350 firmware links it.
+[dependencies]
+
+[dev-dependencies]
+kessel-3d = { path = "../3d" }

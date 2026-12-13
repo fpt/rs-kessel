@@ -12,7 +12,7 @@ mod scene;
 #[test]
 fn the_parity_scene_matches_the_reference_model() {
     let words = scene::words();
-    assert_eq!(scene::render_crc(&words), 0x4326_a16f);
+    assert_eq!(scene::render_crc(&words), 0x5993_9b14);
 }
 
 #[test]

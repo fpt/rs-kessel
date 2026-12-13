@@ -145,7 +145,7 @@ observation carries a `scene3d` record:
 |---|---|
 | 4,096 triangles a scene | past that, triangles are not sent (`dropped`) |
 | 1,024 triangles touching one 32×32 tile | past that, the tile loses them (`dropped`) |
-| guard band | geometry is clipped to the near plane and to -480..800 pixels; the screen clips the rest |
+| guard band | geometry is clipped to the near plane and to one screen beyond each edge (x -320..639, y -240..479 pixels); the screen clips the rest |
 | textures | 1 MiB of texture memory; past it a face draws untextured (`tex_overflow`) |
 | no perspective correction | textures interpolate linearly across the screen, as a PS1's did. A big textured face seen at a slant will swim, so split it into smaller faces |
 
@@ -178,9 +178,34 @@ To check a frame against the model or the board:
 
 ```text
 kessel shot games/gates.lua -n 600 --words gates.words
-# FRAME_CRC 29f59c75
+# FRAME_CRC f6c239e3
 ```
 
 `FRAME_CRC` is the board's own checksum of what it scans out (CRC-32 over the
 doubled 640×480 RGB888). The words file is self-contained: it re-uploads every
 texture the frame samples.
+
+### On xa-pico-gpu
+
+The board this runs on is xa-pico-gpu (Colorlight i9+ or iCESugar-Pro, 640×480)
+with a Pico 2 as the host. The Pico runs `firmware/`: the VM itself, with
+Kessel3D's engine and without the software rasterizer, and `kessel-xa`
+translating each frame's words into xa's — coordinates doubled, the overlay as
+`RECT`s inside the scene. It runs `demo3d.lua` from power-on.
+
+```text
+make firmware-flash                 # once: a Pico 2 held in BOOTSEL
+kessel send games/gates.lua         # compile here, run there
+kessel send --demo demo3d           # the built-in ROMs: demo3d, gates
+kessel send --cmd game              # frame count, fps, words, heap
+```
+
+Only Kessel3D games run there so far: a 2D screen waits for the 2D API to
+become primitives (`docs/accelerator_design.md` §4). To see what xa will draw
+without a board:
+
+```text
+kessel shot games/gates.lua -n 90 --words gates.tang
+cargo run -p kessel-xa --example translate_words -- gates.tang gates.xa
+tools/xa_render.py gates.xa gates.ppm      # xa-pico-gpu's own model
+```

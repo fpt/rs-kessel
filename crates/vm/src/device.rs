@@ -22,6 +22,8 @@
 //! | 0xd | touch   | 0 slot (write) / count (read) · 1 x · 2 y · 3 state (bit0 down, bit1 pressed, bit2 released) · 4 swipe · 5 dx · 6 dy · 7 frames held |
 //! | 0xf | 3d      | Kessel3D only. 1–6 argument latches · 8 draw3d(mesh) · 9 camera3d · a light3d · b ambient3d · c fog3d · d lens3d — see `scene3d.rs` |
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::scene3d::Scene3d;
 
 /// The short side of every screen: 240 px.
@@ -55,6 +57,27 @@ pub enum VideoMode {
 }
 
 impl VideoMode {
+    /// The mode as one byte, for a ROM sent without its metadata (the RP2350
+    /// firmware's `rom` command). Declaration order; stable.
+    pub fn code(self) -> u8 {
+        match self {
+            VideoMode::Square240 => 0,
+            VideoMode::Portrait320 => 1,
+            VideoMode::Landscape320 => 2,
+            VideoMode::Kessel3D => 3,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<VideoMode> {
+        Some(match code {
+            0 => VideoMode::Square240,
+            1 => VideoMode::Portrait320,
+            2 => VideoMode::Landscape320,
+            3 => VideoMode::Kessel3D,
+            _ => return None,
+        })
+    }
+
     /// `(width, height)` in pixels.
     pub fn size(self) -> (usize, usize) {
         match self {
@@ -288,12 +311,29 @@ fn glyph_rows(code: u8) -> [u8; 5] {
 /// (256 = 1.0), returned as two's-complement `u16`. Games use it as
 /// `vx = cos(a) * speed / 256`. Exact at the cardinal angles: sin(0)=0,
 /// sin(64)=256, sin(128)=0, sin(192)=-256.
+///
+/// A table rather than `f64::sin`, so the machine needs no float library and
+/// runs the same on an RP2350: it is `round(sin(a/256·τ)·256)` for the first
+/// quarter turn, and `trig_matches_the_float_formula` pins every angle to that
+/// formula.
 fn trig_fp(angle: u16, cosine: bool) -> u16 {
-    let radians = (angle & 0xff) as f64 / 256.0 * std::f64::consts::TAU;
-    let v = if cosine { radians.cos() } else { radians.sin() };
-    let scaled = (v * 256.0).round() as i32;
-    scaled.clamp(-256, 256) as i16 as u16
+    let a = (angle.wrapping_add(if cosine { 64 } else { 0 }) & 0xff) as usize;
+    let q = match a {
+        0..=64 => SINE_QUARTER[a] as i16,
+        65..=128 => SINE_QUARTER[128 - a] as i16,
+        129..=192 => -(SINE_QUARTER[a - 128] as i16),
+        _ => -(SINE_QUARTER[256 - a] as i16),
+    };
+    q as u16
 }
+
+/// `round(sin(i/256·τ)·256)` for `i` in `0..=64`.
+const SINE_QUARTER: [u16; 65] = [
+    0, 6, 13, 19, 25, 31, 38, 44, 50, 56, 62, 68, 74, 80, 86, 92, 98, 104, 109, 115, 121, 126, 132,
+    137, 142, 147, 152, 157, 162, 167, 172, 177, 181, 185, 190, 194, 198, 202, 206, 209, 213, 216,
+    220, 223, 226, 229, 231, 234, 237, 239, 241, 243, 245, 247, 248, 250, 251, 252, 253, 254, 255,
+    255, 256, 256, 256,
+];
 
 /// An entity record the running game reports to the debug port for observation.
 /// These are authored by the game (not inferred), so the harness can expose or
@@ -1197,6 +1237,15 @@ impl Devices {
         self.scene3d.as_deref()
     }
 
+    /// Forget which textures the 3D GPU holds, so the next frame uploads
+    /// every texture it samples. For a host whose GPU lost its memory (a
+    /// board that was reset); does nothing on a 2D screen.
+    pub fn invalidate_gpu_textures(&mut self) {
+        if let Some(scene) = self.scene3d.as_mut() {
+            scene.invalidate_textures();
+        }
+    }
+
     /// What is on screen, as bytes, and how many bytes make a pixel — for the
     /// observation's hash and its changed-pixel box. A 2D screen is its index
     /// framebuffer, one byte a pixel; Kessel3D is the RGB565 picture, two.
@@ -1797,6 +1846,19 @@ fn shade(c: u8, l: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trig_matches_the_float_formula() {
+        for a in 0..256u16 {
+            for cosine in [false, true] {
+                let radians = a as f64 / 256.0 * std::f64::consts::TAU;
+                let v = if cosine { radians.cos() } else { radians.sin() };
+                let want = ((v * 256.0).round() as i32).clamp(-256, 256) as i16 as u16;
+                assert_eq!(trig_fp(a, cosine), want, "angle {a} cos {cosine}");
+                assert_eq!(trig_fp(a + 256, cosine), want, "only the low byte counts");
+            }
+        }
+    }
 
     /// Every test here runs the default screen.
     const CLASSIC_PIXELS: usize = SHORT_SIDE * SHORT_SIDE;

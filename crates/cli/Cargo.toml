@@ -46,5 +46,10 @@ softbuffer = { version = "0.4", optional = true }
 # plays those samples is the host's business.
 cpal = { version = "0.15", optional = true }
 
+# `kessel send` sets the Pico's serial port raw (termios). Already in the
+# tree under winit and cpal; named here because send uses it directly.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"

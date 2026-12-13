@@ -45,9 +45,11 @@ use crate::raster::SCENE_MAX_TRIS;
 const VF: u32 = 4;
 const CX16: i64 = 160 * 16;
 const CY16: i64 = 120 * 16;
-/// Guard band, pixels: a little inside the GPU's -512..+831.
-const GB_LO: i64 = -480;
-const GB_HI: i64 = 800;
+/// Guard band, logical pixels: one screen beyond each edge. The profile's
+/// (`docs/accelerator_design.md` §11.2.2): inside tang's −512..+831, and at
+/// twice the size exactly xa's −640..+1279 × −480..+959.
+const GB_X: (i64, i64) = (-320, 639);
+const GB_Y: (i64, i64) = (-240, 479);
 
 /// The neutral light level: 1×.
 pub const NEUTRAL: u8 = 128;
@@ -387,10 +389,10 @@ impl Gte {
         let (x, y, z) = (p[0], p[1], p[2]);
         [
             z - self.near4,
-            self.f16 * x + (CX16 / 16 - GB_LO) * 16 * z,
-            -self.f16 * x + (GB_HI - CX16 / 16) * 16 * z,
-            -self.f16 * y + (CY16 / 16 - GB_LO) * 16 * z,
-            self.f16 * y + (GB_HI - CY16 / 16) * 16 * z,
+            self.f16 * x + (CX16 / 16 - GB_X.0) * 16 * z,
+            -self.f16 * x + (GB_X.1 - CX16 / 16) * 16 * z,
+            -self.f16 * y + (CY16 / 16 - GB_Y.0) * 16 * z,
+            self.f16 * y + (GB_Y.1 - CY16 / 16) * 16 * z,
         ]
     }
 
@@ -443,8 +445,10 @@ impl Gte {
 
     fn project(&self, v: &CVert) -> TriVertex {
         let z = v.p[2].max(1);
-        let sx = (CX16 + self.f16 * v.p[0] / z).clamp(-512 * 16, 831 * 16);
-        let sy = (CY16 - self.f16 * v.p[1] / z).clamp(-512 * 16, 831 * 16);
+        // Clipping keeps a vertex on the band; rounding can put it a fraction
+        // past, so the band is also a clamp.
+        let sx = (CX16 + self.f16 * v.p[0] / z).clamp(GB_X.0 * 16, GB_X.1 * 16);
+        let sy = (CY16 - self.f16 * v.p[1] / z).clamp(GB_Y.0 * 16, GB_Y.1 * 16);
         // 1/z is what is linear across the screen, so it is what the GPU may
         // interpolate: 0 at the near plane, toward 65535 far away.
         let zb = (65535 - (self.near4 << 16) / z).clamp(0, 65534);

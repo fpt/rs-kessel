@@ -9,14 +9,23 @@ description = "A tiny deterministic fantasy-console VM: stack machine, assembler
 [dependencies]
 # The synth's event and bank types. The dependency points this way — never the
 # reverse — so a standalone instrument can link kessel-audio without the VM.
-kessel-audio = { path = "../audio" }
+kessel-audio = { path = "../audio", default-features = false }
 # Kessel3D's engine and the 3D GPU's reference rasterizer. no_std, so the
 # firmware that runs this VM on an RP2350 links the same geometry code.
 kessel-3d = { path = "../3d" }
-parking_lot.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
+parking_lot = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[features]
+default = ["std"]
+# The console, the compilers and the agent tools. Off, the crate is the
+# machine alone, no_std + alloc, for the RP2350 firmware.
+std = ["raster", "kessel-audio/std", "dep:parking_lot", "dep:serde", "dep:serde_json", "dep:thiserror"]
+# Run a Kessel3D frame's words through the software rasterizer, so the PC
+# shows the picture. A board has the GPU and skips it (it is ~460 KB).
+raster = []
 
 [dev-dependencies]
 tempfile = "3"
