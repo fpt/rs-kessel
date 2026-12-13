@@ -740,6 +740,7 @@ dependencies = [
  "kessel-3d",
  "kessel-audio",
  "kessel-vm",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",
@@ -781,6 +782,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "kessel-xa"
+version = "0.1.0"
+dependencies = [
+ "kessel-3d",
 ]
 
 [[package]]

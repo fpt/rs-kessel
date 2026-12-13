@@ -17,8 +17,10 @@ ENTRY(reset);
 EXTERN(VECTORS);
 EXTERN(IMAGE_DEF);
 
-/* Full descending stack from the top of the striped SRAM. */
+/* Full descending stack from the top of the striped SRAM, 32 KB of it; the
+ * heap is everything between .bss and the stack. */
 __stack_top = ORIGIN(RAM) + LENGTH(RAM);
+__heap_end = __stack_top - 32K;
 
 SECTIONS
 {
@@ -64,6 +66,8 @@ SECTIONS
         . = ALIGN(4);
         __ebss = .;
     } > RAM
+
+    ASSERT(__ebss + 128K <= __heap_end, "less than 128 KB left for the heap")
 
     /DISCARD/ :
     {

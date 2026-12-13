@@ -11,10 +11,10 @@ A tiny fantasy console, shipped three ways from one VM:
 - **The Android app** (`android/`) — a plain-Kotlin player for the games bundled
   in `games/`, over the same VM compiled to a `.so`.
 
-- **Rust**: workspace in `crates/`, six members — `vm` (`kessel-vm`),
+- **Rust**: workspace in `crates/`, seven members — `vm` (`kessel-vm`),
   `audio` (`kessel-audio`), `3d` (`kessel-3d`), `cli` (`kessel`), `ffi`
-  (`kessel-ffi`), and `uf2` (`kessel-uf2`). `firmware/` is a separate
-  workspace: it only builds for the RP2350
+  (`kessel-ffi`), `uf2` (`kessel-uf2`) and `xa` (`kessel-xa`). `firmware/` is
+  a separate workspace: it only builds for the RP2350
 - **Platforms**: macOS, Windows, Linux, Android. `kessel mcp` is headless-safe.
 
 ## Architecture
@@ -420,7 +420,9 @@ pixels; a game's logic and its pixels in one file means neither can be read.
 
 | File | Purpose |
 |------|---------|
-| `src/lib.rs` | `VmConsole` — the machine plus the authoring workspace (sources, ROMs, snapshots) and the `Observation` record. Disk-backed when a root is set. |
+| `src/lib.rs` | The crate root: which modules build without `std` (the machine) and which need it. |
+| `src/console.rs` | `VmConsole` — the machine plus the authoring workspace (sources, ROMs, snapshots) and the `Observation` record. Disk-backed when a root is set. |
+| `src/prelude.rs` | `alloc`'s `Vec`, `String`, `format!`…, so the machine's modules read the same with and without `std`. |
 | `src/audio.rs` | Offline render: run the game, render its sound, and report what happened in numbers — the agent has no ears. |
 | `src/isa.rs` | The 34-opcode instruction set. |
 | `src/vm.rs` | The stack machine: memory, stacks, fetch/execute, frame runner. |
@@ -632,12 +634,40 @@ runs, then `SWAP` — and runs them. `Devices::end_frame` is called by
 ### `firmware/` and `crates/uf2` — the RP2350 host
 
 `firmware/` (`kessel-firmware`) is the program the Pico 2 on the rp-harness
-runs: `no_std`, `no_main`, **no dependencies** — no Pico SDK, no HAL, no
-picotool. Today it only proves the image boots (it blinks GP25); clocks, then
-HSTX to xa-pico-gpu, then the VM come next. `make firmware` builds it and
-`kessel-uf2`'s `elf2uf2` packs the ELF for the BOOTSEL drive.
+runs, in front of xa-pico-gpu: `no_std`, `no_main`, and **no crates from
+outside this repository** — no Pico SDK, no HAL, no picotool. It is two things
+on one USB serial port:
 
-Three things there are load-bearing:
+- **The game** (`app.rs`): `kessel-vm` without `std` running a Kessel3D ROM —
+  `demo3d` from power-on — one frame per VSYNC, each frame's words translated
+  by `kessel-xa` and streamed over HSTX, a packet at a time as `GPU_FREE`
+  allows. `demo <name>` switches built-in ROMs (compiled from `games/` by
+  `build.rs` with the same compiler `kessel run` uses); `kessel send game.lua`
+  compiles on the PC and sends the ROM (`rom`). The board has no compiler.
+- **The bridge** (`bridge.rs`): tang-verilog's harness bridge (version 3)
+  command for command and reply for reply — `ping`, `status`, `spi`, `spib`,
+  `stream`, `freq`, `reset`, `irqwait`, `wiretest`, `bootsel`, `hstx*` — so
+  `harness.py` and xa's `hostlink.py` / `scenario.py` run against it
+  unchanged. A command that drives the FPGA **pauses the game** first; `run`
+  resumes it and re-sends every texture.
+
+`rp.rs` (clocks, timer, GPIO, edges, the boot ROM's reboot), `usb.rs` (a
+polled CDC-ACM device), `link.rs` (SPI, HSTX, the harness pins) and `heap.rs`
+(first fit, merging, for `alloc`) are written against the RP2350 datasheet.
+None of it has run on a board yet.
+
+`kessel-vm` builds without `std` for this: default features off, it is
+`vm`, `isa`, `device` and `scene3d` over `alloc` (`prelude.rs`), and
+`kessel-audio` without `std` is `AudioEvent` alone. The `raster` feature (on
+with `std`) is the software rasterizer; the board skips it — it is ~460 KB, and
+the board has the GPU. `trig_fp` is a table rather than `f64::sin` so the
+machine needs no float library; a test pins it to the formula.
+
+Load-bearing:
+
+- **Nothing is driven unless VSYNC rose in the last 100 ms**, and every harness
+  pin is an input at its idle pull except while driven — the C bridge's rules,
+  which are what make it safe to plug into an FPGA with no design loaded.
 
 - **The boot ROM runs nothing without an IMAGE_DEF block in the first 4 KB.**
   `link.x` puts the vector table first and the block right after it (the block
@@ -651,6 +681,20 @@ Three things there are load-bearing:
 - **Its own workspace, not a member of `crates/`.** `cargo test` over
   `crates/` builds for the PC, where a `no_main` binary has no entry point.
   `kessel-uf2` is the opposite: a host tool, and a member.
+
+### `crates/xa` — `kessel-xa`
+
+xa-pico-gpu's backend, stage 0 (`docs/accelerator_design.md` §11.6): **tang's
+frame words translated into xa's**, the HSTX packet (`hstx_pack` of the C
+bridge, word for word) and the register map. `no_std`, dependency-free. Its
+input changes when the `Accelerator` trait lands; its output is the encoder's.
+It is checked against xa's own model — `tools/xa_render.py` draws a translated
+frame with `../xa-pico-gpu/tools/model/gpu_model.py` — not yet by a parity CRC.
+
+The engine's guard band is one screen beyond each edge (x −320..639, y
+−240..479 logical), which at 2× is exactly xa's. A triangle past it would be
+dropped by the translation and counted (`guard_dropped`); none is, since the
+engine clips to it.
 
 ### `crates/ffi` — `kessel-ffi`
 
@@ -863,6 +907,7 @@ cd crates && cargo build --release --no-default-features   # headless
 
 make firmware          # RP2350 host firmware → firmware/target/kessel-firmware.uf2
 make firmware-flash    # …and copy it to a Pico 2 held in BOOTSEL (PICO_DRIVE=/Volumes/RP2350)
+./crates/target/release/kessel send games/gates.lua   # run a Kessel3D game on the board
 
 cd crates && cargo run -p kessel-audio --example preview   # → target/audio-preview/*.wav
 ```
@@ -879,7 +924,9 @@ kessel/
 ├── crates/3d/          kessel-3d: Kessel3D's engine + the 3D GPU rasterizer (no_std)
 ├── crates/cli/         kessel: `mcp` + `play`
 ├── crates/uf2/         kessel-uf2: ELF → UF2 for the RP2350, with the boot check
-├── firmware/           kessel-firmware: the RP2350 host (no_std, own workspace)
+├── crates/xa/          kessel-xa: xa-pico-gpu backend, stage 0 (tang words → xa words)
+├── firmware/           kessel-firmware: the RP2350 host — the VM on xa, plus the
+│                     harness bridge's probing commands (no_std, own workspace)
 ├── games/              sample games / luax reference corpus
 │                     (`rogue.lua` is the lighting example,
 │                     `gates.lua` the Kessel3D one, `demo3d.lua`

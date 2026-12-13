@@ -2,7 +2,9 @@
 
 **Status: the agreed direction (2026-12-10; section 11 and the `Vertex` and
 guard-band changes it forced, 2026-12-12; xa's 320×240 build dropped,
-2026-12-13). Nothing here is implemented yet.**
+2026-12-13). Implemented so far: the guard band of 11.2.2, and a first stage
+of the xa backend that translates tang's words (11.6, stage 0). The trait
+itself is not.**
 It revises two decisions `CLAUDE.md` listed under Kessel3D as settled; section 9
 names them, and `CLAUDE.md` now says the same.
 
@@ -588,6 +590,13 @@ old band but not the new one. If the parity scene has such a triangle, its CRC
 is re-derived through tang's model in the same commit, and that commit says
 so.
 
+**Done (2026-12-13).** `GB_X` = −320..639 and `GB_Y` = −240..479, as clip
+planes and as the projection clamp. The parity scene had such a triangle: its
+CRC moved from `4326a16f` to `59939b14`, and tang-verilog's `gpu_model.py`
+computes `59939b14` from the same words. On xa it is what put the floor and
+sky of `games/gates.lua` back: under the old band, four of its triangles were
+past xa's at 2×.
+
 #### 11.2.3 `Caps`, filled in
 
 | Field | tang | xa (i9+) | xa (iCESugar-Pro) |
@@ -786,10 +795,20 @@ until the *console* has a feature that needs one:
   runs to the horizon passes 1:1,000 within one triangle. `persp_inexact` will
   show how often. If it is often, the backend subdivides those triangles,
   which w also allows.
-- **The parity scene's guard-band change** (11.2.2) needs checking before step 2
-  lands.
 
 ### 11.6 Order of work
+
+**Stage 0, done (2026-12-13): `crates/xa` (`kessel-xa`) translates tang's
+frame words into xa's**, so a Kessel3D game runs on the board before the trait
+exists. It is what the RP2350 firmware (`firmware/`) sends. It does what the
+encoder will do: doubled coordinates, uploads moved to xa's texture memory,
+one table entry per binding a scene, the overlay as `RECT`s inside the scene
+after the triangles, and a scene split at 4,096 primitives, 1,024 in a tile or
+64 textures. What it cannot do is what tang's words do not carry: w, so
+textures stay affine. Its check is xa's own model, not yet a parity CRC:
+`tools/xa_render.py` draws a translated frame with `gpu_model.py`, and
+`games/demo3d.lua` and `games/gates.lua` come out as the PC's picture at 2×.
+The steps below replace its input, not its output.
 
 1. Steps 1–2 of section 8, with the guard band of 11.2.2 and `Vertex.w` in the trait
    from the start. Any `Vertex` without w would be changed twice.

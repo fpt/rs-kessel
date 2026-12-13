@@ -20,6 +20,7 @@ mod mcp;
 #[cfg(feature = "play")]
 mod play;
 mod render_audio;
+mod send;
 mod shot;
 
 use std::path::{Path, PathBuf};
@@ -38,6 +39,10 @@ USAGE:
                                   no audio device — works headless and over ssh)
     kessel shot <file>            Write one frame to a .png (no window, no GPU —
                                   the way to see a layout without a screen)
+    kessel send <file.lua>        Compile a Kessel3D game and run it on the board
+                                  (the RP2350 firmware over USB serial); also
+                                  --demo <name> for a built-in, --cmd <line>
+                                  for any firmware command
 
 THE WORKSPACE (`mcp`):
     `mcp` takes no options — the agent names its own workspace. An ABSOLUTE path
@@ -56,6 +61,10 @@ OPTIONS:
     --out, -o <file>   Where to write the .wav (default: <name>.wav here)
     --buttons <list>   Buttons held for the whole run, e.g. A,RIGHT — a sound
                        behind a button needs the button pressed
+
+    For `send`:
+    --port, -p <path>  The Pico's serial port (default: $HARNESS_PORT, else the
+                       /dev/cu.usbmodem* that answers as the Kessel firmware)
 
     For `shot`:
     --frames, -n <n>   Which frame to capture (default 60 = one second in)
@@ -117,6 +126,7 @@ fn run() -> Result<(), String> {
         Some("attach") => run_attach(parse_attach(&args[1..])?),
         Some("render-audio") => render_audio::run(render_audio::parse(&args[1..])?),
         Some("shot") => shot::run(shot::parse(&args[1..])?),
+        Some("send") => send::run(send::parse(&args[1..])?),
         // `play` was split into `run` and `attach`; name both rather than
         // leaving someone with muscle memory at a bare "unknown command".
         Some("play") => Err(
@@ -129,7 +139,7 @@ fn run() -> Result<(), String> {
         // dumping the whole usage block on someone who nearly had it right.
         Some(other) => Err(format!(
             "unknown command '{other}' — expected `mcp`, `run`, `attach`, \
-             `render-audio`, or `shot`\n\n\
+             `render-audio`, `shot`, or `send`\n\n\
              Did you mean: kessel run {other}"
         )),
     }

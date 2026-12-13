@@ -3,7 +3,7 @@ name = "kessel-firmware"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Kessel's host firmware for the RP2350 (Pico 2): no_std, dependency-free, packed to UF2 by kessel-uf2."
+description = "Kessel's host firmware for the RP2350 (Pico 2): runs Kessel3D games on xa-pico-gpu and keeps the harness bridge's probing commands. no_std; packed to UF2 by kessel-uf2."
 publish = false
 
 # Its own workspace, not a member of crates/: it only builds for
@@ -11,7 +11,14 @@ publish = false
 # workspace would try to build it for the PC, where no_main has no entry point.
 [workspace]
 
+# Only this repository's crates: the machine without std, and the xa backend.
 [dependencies]
+kessel-vm = { path = "../crates/vm", default-features = false }
+kessel-xa = { path = "../crates/xa" }
+
+# The same VM with std, on the PC, to compile the built-in demos.
+[build-dependencies]
+kessel-vm = { path = "../crates/vm" }
 
 [[bin]]
 name = "kessel-firmware"

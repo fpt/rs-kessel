@@ -1,0 +1,379 @@
+//! tang frame words → xa frame words.
+//!
+//! A Kessel3D frame from `Scene3d::end_frame` is, in tang's words:
+//!
+//! ```text
+//! UPLOAD …            textures whose tiles changed
+//! CLUT_WRITE          the palette
+//! BEGIN_SCENE         clear colour, Z from far
+//!   SET_TEX / TRI …   opaque, then semi-transparent far to near
+//! END_SCENE
+//! FILL_RECT …         the 2D overlay, runs of one colour
+//! SWAP
+//! ```
+//!
+//! and becomes, in xa's:
+//!
+//! ```text
+//! UPLOAD …            the same words, at xa's texture memory (+TEX_OFFSET)
+//! CLUT_WRITE          unchanged (the same command on both)
+//! BEGIN_SCENE         the same flags
+//!   SET_TEX / TRI …   doubled coordinates; SET_TEX writes a table index
+//!   RECT …            the overlay, inside the scene, after every triangle
+//! END_SCENE
+//! SWAP
+//! ```
+//!
+//! Three differences need more than a re-encoding:
+//!
+//! - **Texture binding.** tang's `SET_TEX` takes effect at once; xa's writes
+//!   one of 64 table entries that are read at `END_SCENE`. Each distinct
+//!   binding in a scene gets its own entry.
+//! - **Limits.** xa draws at most 4,096 primitives a scene and 1,024 a tile,
+//!   and the table has 64 entries. A scene past any of those is **split**: the
+//!   first part writes its Z back, the next starts from the picture and the Z
+//!   so far. The picture is the same; only the time grows ([`Stats::scenes`]).
+//! - **The overlay goes inside the scene.** xa has no 2D command outside the
+//!   tile engine, and a `RECT` outside a scene reads and writes its tiles one
+//!   at a time. Inside, after the triangles with Z off, it is "3D under, 2D
+//!   over" by order, which is what section 4 of the design makes of it.
+
+use alloc::vec::Vec;
+
+use crate::{DEVICE_H, DEVICE_W, SCALE};
+
+// tang's opcodes (kessel-3d's `cmd`), and xa's where they differ.
+const T_FILL_RECT: u32 = 0x02;
+const SWAP: u32 = 0x03;
+const UPLOAD: u32 = 0x04;
+const TRI: u32 = 0x20;
+const SET_TEX: u32 = 0x21;
+const X_RECT: u32 = 0x24;
+const BEGIN_SCENE: u32 = 0x25;
+const END_SCENE: u32 = 0x26;
+const CLUT_WRITE: u32 = 0x28;
+
+const F_GOURAUD: u32 = 1;
+const F_TEX: u32 = 2;
+const F_Z: u32 = 8;
+
+const SCENE_WRITE_Z: u32 = 4;
+
+/// tang keeps textures at `0x0A_0000..0x0E_0000`; xa at `0x14_0000..`. The
+/// offset keeps every base a multiple of its texture's size, which both
+/// require: `0x0A_0000` is a multiple of the largest texture (8 Ki words).
+pub const TEX_OFFSET: u32 = 0x14_0000 - 0x0A_0000;
+const TANG_TEX: core::ops::Range<u32> = 0x0A_0000..0x0E_0000;
+
+/// xa's guard band in 12.4 device pixels (specification §4): x −640..+1279,
+/// y −480..+959.
+pub const GUARD_X: (i32, i32) = (-640 * 16, 1279 * 16);
+pub const GUARD_Y: (i32, i32) = (-480 * 16, 959 * 16);
+
+const SCENE_MAX: u32 = 4096;
+const TILE_MAX: u16 = 1024;
+const TABLE: usize = 64;
+const TILES_X: usize = (DEVICE_W / 32) as usize;
+const TILES_Y: usize = (DEVICE_H / 32) as usize;
+
+/// What one frame's translation did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub tris: u32,
+    pub rects: u32,
+    /// Scenes sent for the frame's one tang scene: 1 unless it was split.
+    pub scenes: u32,
+    /// Triangles with a vertex past xa's guard band at twice the size. tang's
+    /// band is wider (−480..+800 logical); the design narrows the engine's to
+    /// fit (§11.2.2). Until then they are dropped, not drawn wrong.
+    pub guard_dropped: u32,
+    /// Uploads outside tang's texture memory, and words this does not know.
+    /// Both are skipped.
+    pub unknown: u32,
+    /// Words written.
+    pub words: u32,
+}
+
+/// A tang texture binding (`SET_TEX`'s two words).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Binding {
+    w0: u32,
+    w1: u32,
+}
+
+impl Binding {
+    /// xa's `SET_TEX` for table entry `idx`.
+    fn xa(&self, idx: usize, out: &mut Vec<u32>) {
+        let fmt = self.w0 >> 16 & 3;
+        let clut = self.w0 >> 8 & 0xFF;
+        let wl = self.w0 >> 4 & 15;
+        let hl = self.w0 & 15;
+        let base = (self.w1 & 0x1F_FFFF) + TEX_OFFSET;
+        out.push(SET_TEX << 24 | (idx as u32) << 16);
+        out.push(clut << 24 | (base & 0x1F_FFFF));
+        out.push(fmt | wl << 8 | hl << 12);
+    }
+}
+
+/// One primitive of the scene, already in xa's words.
+struct Prim {
+    /// Index into the frame's word buffer.
+    at: usize,
+    len: usize,
+    tex: Option<Binding>,
+    /// Device-pixel bounding box, clamped to the screen; `None` off screen.
+    tiles: Option<(usize, usize, usize, usize)>,
+}
+
+/// Translates one frame. `out` is appended to.
+pub fn translate(tang: &[u32], out: &mut Vec<u32>) -> Stats {
+    let start = out.len();
+    let mut st = Stats::default();
+    // Primitives are encoded into `prims_words` and emitted at SWAP, so that
+    // the overlay can join the scene and the scene can be split knowing what
+    // comes after.
+    let mut prims_words: Vec<u32> = Vec::new();
+    let mut prims: Vec<Prim> = Vec::new();
+    let mut scene: Option<u32> = None; // the scene's BEGIN_SCENE word
+    let mut bound: Option<Binding> = None;
+
+    let mut i = 0;
+    while i < tang.len() {
+        let w = tang[i];
+        let op = w >> 24;
+        match op {
+            UPLOAD => {
+                let n = (w & 0xFF_FFFF) as usize;
+                let Some(&addr) = tang.get(i + 1) else { break };
+                let data = tang.get(i + 2..i + 2 + n).unwrap_or(&[]);
+                if TANG_TEX.contains(&addr) && data.len() == n {
+                    out.push(w);
+                    out.push(addr + TEX_OFFSET);
+                    out.extend_from_slice(data);
+                } else {
+                    st.unknown += 1;
+                }
+                i += 2 + n;
+            }
+            CLUT_WRITE => {
+                let n = (w & 0x1FF) as usize;
+                let end = (i + 1 + n.div_ceil(2)).min(tang.len());
+                out.extend_from_slice(&tang[i..end]);
+                i = end;
+            }
+            BEGIN_SCENE => {
+                scene = Some(w);
+                bound = None;
+                i += 1;
+            }
+            SET_TEX => {
+                if let Some(&w1) = tang.get(i + 1) {
+                    bound = Some(Binding { w0: w, w1 });
+                }
+                i += 2;
+            }
+            TRI => {
+                let flags = w >> 16 & 0xFF;
+                let per = 1
+                    + (flags & F_GOURAUD != 0) as usize
+                    + (flags & F_Z != 0) as usize
+                    + (flags & F_TEX != 0) as usize;
+                let n = 1 + 3 * per;
+                let Some(words) = tang.get(i..i + n) else {
+                    break;
+                };
+                i += n;
+                let at = prims_words.len();
+                match tri(words, flags, per, &mut prims_words) {
+                    Some(tiles) => {
+                        prims.push(Prim {
+                            at,
+                            len: prims_words.len() - at,
+                            tex: if flags & F_TEX != 0 { bound } else { None },
+                            tiles,
+                        });
+                        st.tris += 1;
+                    }
+                    None => {
+                        prims_words.truncate(at);
+                        st.guard_dropped += 1;
+                    }
+                }
+            }
+            END_SCENE => i += 1,
+            T_FILL_RECT => {
+                let (Some(&xy), Some(&wh)) = (tang.get(i + 1), tang.get(i + 2)) else {
+                    break;
+                };
+                i += 3;
+                let (x, y) = ((xy & 0xFFFF) as i32, (xy >> 16) as i32);
+                let (rw, rh) = ((wh & 0xFFFF) as i32, (wh >> 16) as i32);
+                if rw == 0 || rh == 0 {
+                    continue;
+                }
+                let (x0, y0) = (x * SCALE, y * SCALE);
+                let (x1, y1) = ((x + rw) * SCALE - 1, (y + rh) * SCALE - 1);
+                let at = prims_words.len();
+                prims_words.push(X_RECT << 24 | (w & 0xFFFF));
+                prims_words.push((y0 as u32) << 16 | x0 as u32);
+                prims_words.push((y1 as u32) << 16 | x1 as u32);
+                prims.push(Prim {
+                    at,
+                    len: 3,
+                    tex: None,
+                    tiles: clamp_tiles(x0, y0, x1, y1),
+                });
+                st.rects += 1;
+            }
+            SWAP => {
+                emit_scene(scene.take(), &prims, &prims_words, out, &mut st);
+                prims.clear();
+                prims_words.clear();
+                out.push(SWAP << 24);
+                i += 1;
+            }
+            _ => {
+                st.unknown += 1;
+                i += 1;
+            }
+        }
+    }
+    // A frame cut short of its SWAP still draws what it had.
+    if !prims.is_empty() || scene.is_some() {
+        emit_scene(scene, &prims, &prims_words, out, &mut st);
+    }
+    st.words = (out.len() - start) as u32;
+    st
+}
+
+/// One tang `TRI` in xa's words: coordinates doubled, colour gains an alpha,
+/// Z gains a (zero) q. Returns the tiles it covers, or `None` (and writes a
+/// partial primitive the caller truncates) when a vertex is past the band.
+fn tri(
+    words: &[u32],
+    flags: u32,
+    per: usize,
+    out: &mut Vec<u32>,
+) -> Option<Option<(usize, usize, usize, usize)>> {
+    out.push(words[0]);
+    let (mut lx, mut ly, mut hx, mut hy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for v in 0..3 {
+        let base = 1 + v * per;
+        let xy = words[base];
+        let x = (xy & 0xFFFF) as u16 as i16 as i32 * SCALE;
+        let y = (xy >> 16) as u16 as i16 as i32 * SCALE;
+        if x < GUARD_X.0 || x > GUARD_X.1 || y < GUARD_Y.0 || y > GUARD_Y.1 {
+            return None;
+        }
+        lx = lx.min(x);
+        ly = ly.min(y);
+        hx = hx.max(x);
+        hy = hy.max(y);
+        out.push((y as u16 as u32) << 16 | x as u16 as u32);
+        let mut k = base + 1;
+        if flags & F_GOURAUD != 0 {
+            out.push(0xFF00_0000 | (words[k] & 0xFF_FFFF));
+            k += 1;
+        }
+        if flags & F_Z != 0 {
+            out.push(words[k] & 0xFFFF);
+            k += 1;
+        }
+        if flags & F_TEX != 0 {
+            out.push(words[k]);
+        }
+    }
+    Some(clamp_tiles(lx >> 4, ly >> 4, hx >> 4, hy >> 4))
+}
+
+fn clamp_tiles(x0: i32, y0: i32, x1: i32, y1: i32) -> Option<(usize, usize, usize, usize)> {
+    if x1 < 0 || y1 < 0 || x0 >= DEVICE_W || y0 >= DEVICE_H {
+        return None;
+    }
+    let c = |v: i32, hi: i32| (v.clamp(0, hi - 1) / 32) as usize;
+    Some((
+        c(x0, DEVICE_W),
+        c(y0, DEVICE_H),
+        c(x1, DEVICE_W),
+        c(y1, DEVICE_H),
+    ))
+}
+
+/// Emits the scene, split where a limit would be passed.
+fn emit_scene(
+    begin: Option<u32>,
+    prims: &[Prim],
+    words: &[u32],
+    out: &mut Vec<u32>,
+    st: &mut Stats,
+) {
+    // A frame without a scene (it has none in Kessel3D, but a word stream
+    // could) still needs one to draw its rectangles in.
+    let begin = begin.unwrap_or(BEGIN_SCENE << 24);
+
+    // Plan the parts first: each part's flags depend on whether one follows.
+    let mut parts: Vec<usize> = Vec::new(); // start index of each part
+    {
+        let mut count = 0u32;
+        let mut table: Vec<Binding> = Vec::new();
+        let mut tiles = [0u16; TILES_X * TILES_Y];
+        parts.push(0);
+        for (k, p) in prims.iter().enumerate() {
+            let new_binding = p.tex.is_some_and(|b| !table.contains(&b));
+            let tile_full = p.tiles.is_some_and(|(x0, y0, x1, y1)| {
+                (y0..=y1).any(|ty| (x0..=x1).any(|tx| tiles[ty * TILES_X + tx] >= TILE_MAX))
+            });
+            if count == SCENE_MAX || (new_binding && table.len() == TABLE) || tile_full {
+                parts.push(k);
+                count = 0;
+                table.clear();
+                tiles = [0; TILES_X * TILES_Y];
+            }
+            count += 1;
+            if let Some(b) = p.tex {
+                if !table.contains(&b) {
+                    table.push(b);
+                }
+            }
+            if let Some((x0, y0, x1, y1)) = p.tiles {
+                for ty in y0..=y1 {
+                    for tx in x0..=x1 {
+                        tiles[ty * TILES_X + tx] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    for (n, &first) in parts.iter().enumerate() {
+        let last = n + 1 == parts.len();
+        let end = parts.get(n + 1).copied().unwrap_or(prims.len());
+        // The first part keeps the frame's clear; later ones start from the
+        // picture and Z so far. Every part but the last writes its Z back.
+        let mut b = if n == 0 { begin } else { BEGIN_SCENE << 24 };
+        if !last {
+            b |= SCENE_WRITE_Z << 16;
+        }
+        out.push(b);
+        let mut table: Vec<Binding> = Vec::new();
+        let mut current: Option<usize> = None;
+        for p in &prims[first..end] {
+            if let Some(binding) = p.tex {
+                let idx = match table.iter().position(|t| *t == binding) {
+                    Some(i) => i,
+                    None => {
+                        table.push(binding);
+                        table.len() - 1
+                    }
+                };
+                if current != Some(idx) {
+                    binding.xa(idx, out);
+                    current = Some(idx);
+                }
+            }
+            out.extend_from_slice(&words[p.at..p.at + p.len]);
+        }
+        out.push(END_SCENE << 24);
+        st.scenes += 1;
+    }
+}

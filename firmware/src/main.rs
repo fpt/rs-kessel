@@ -1,57 +1,47 @@
-//! Kessel's host firmware for the RP2350 (Pico 2 on the rp-harness).
+//! Kessel's host firmware for the RP2350 (Pico 2 on the rp-harness), driving
+//! xa-pico-gpu.
 //!
-//! What it does today is prove that the image boots: it blinks the Pico 2's
-//! LED (GP25). Everything a boot needs is in this file and `link.x`, with no
-//! crates, no Pico SDK and no picotool:
+//! It is two things on one USB serial port:
 //!
-//! - the vector table, first in flash;
-//! - the IMAGE_DEF block, which the boot ROM must find before it runs anything;
-//! - `reset`: FPU on, `.data` copied, `.bss` zeroed, then `main`.
+//! - **The game** ([`app`]): a Kessel VM running a Kessel3D ROM — the
+//!   built-in `demo3d` from power-on — whose frames are translated for xa
+//!   ([`kessel_xa`]) and streamed over HSTX. `demo <name>` switches to
+//!   another built-in ROM, and `kessel send game.lua` compiles a game on the
+//!   PC and sends it (`rom`).
+//! - **The bridge** ([`bridge`]): tang-verilog's harness bridge, command for
+//!   command, so the probing tools (`harness.py`, xa's `hostlink.py` and
+//!   `scenario.py`) work against it unchanged. A probe pauses the game.
 //!
-//! `make firmware` builds it and packs the ELF with `kessel-uf2`, which also
-//! checks that the block is there. A Pico 2 held in BOOTSEL takes the `.uf2`
-//! as a file copy.
+//! No crates from outside this repository, no Pico SDK and no picotool:
 //!
-//! Clocks are left as the boot ROM set them (the ring oscillator), so the
-//! blink rate is approximate. XOSC + PLL, then HSTX to the GPU, come next.
+//! - [`rp`]: clocks, timer, GPIO, edge interrupts, the boot ROM's reboot.
+//! - [`usb`]: a CDC-ACM device.
+//! - [`link`]: SPI, HSTX and the harness pins.
+//! - [`heap`]: the allocator the VM's `alloc` needs.
+//!
+//! `make firmware` builds it and packs the UF2 with `kessel-uf2`.
 
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+mod app;
+mod bridge;
+mod demos;
+mod heap;
+mod link;
+mod rp;
+mod usb;
+
 use core::arch::asm;
 use core::panic::PanicInfo;
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
-mod reg {
-    //! The few RP2350 registers this firmware touches (datasheet section 2.2).
-    //! Each block has atomic aliases: +0x2000 sets bits, +0x3000 clears them.
+use bridge::{Bridge, LINE_MAX};
 
-    pub const RESETS: usize = 0x4002_0000;
-    pub const RESETS_RESET: usize = RESETS;
-    pub const RESETS_RESET_DONE: usize = RESETS + 0x08;
-    pub const RESET_IO_BANK0: u32 = 1 << 6;
-    pub const RESET_PADS_BANK0: u32 = 1 << 9;
-
-    pub const IO_BANK0: usize = 0x4002_8000;
-    pub const PADS_BANK0: usize = 0x4003_8000;
-    pub const SIO: usize = 0xd000_0000;
-    pub const SIO_GPIO_OUT_XOR: usize = SIO + 0x028;
-    pub const SIO_GPIO_OE_SET: usize = SIO + 0x038;
-
-    pub const FUNCSEL_SIO: u32 = 5;
-    pub const PAD_IE: u32 = 1 << 6;
-    pub const PAD_OD: u32 = 1 << 7;
-    /// RP2350 pads come out of reset isolated; nothing reaches the pin until
-    /// this is cleared.
-    pub const PAD_ISO: u32 = 1 << 8;
-
-    pub const CLEAR: usize = 0x3000;
-
-    /// Cortex-M33 coprocessor access control (CP10/CP11 are the FPU).
-    pub const SCB_CPACR: usize = 0xe000_ed88;
-}
-
-const LED: usize = 25;
+#[global_allocator]
+pub static HEAP: heap::Heap = heap::Heap::empty();
 
 // ---------------------------------------------------------------- boot
 
@@ -69,30 +59,26 @@ pub static IMAGE_DEF: [u32; 5] = [
     0xab12_3579, // PICOBIN_BLOCK_MARKER_END
 ];
 
-type Handler = unsafe extern "C" fn() -> !;
+type Handler = unsafe extern "C" fn();
 
-/// Entries 1..15 of the vector table; `link.x` writes entry 0 (the stack top).
-/// The external interrupts are left out until something enables one.
+const IRQS: usize = 52;
+
+/// Entries 1.. of the vector table; `link.x` writes entry 0 (the stack top).
 #[link_section = ".vector_table"]
 #[no_mangle]
 #[used]
-pub static VECTORS: [Option<Handler>; 15] = [
-    Some(reset), // 1  Reset
-    Some(trap),  // 2  NMI
-    Some(trap),  // 3  HardFault
-    Some(trap),  // 4  MemManage
-    Some(trap),  // 5  BusFault
-    Some(trap),  // 6  UsageFault
-    Some(trap),  // 7  SecureFault
-    None,        // 8
-    None,        // 9
-    None,        // 10
-    Some(trap),  // 11 SVCall
-    Some(trap),  // 12 DebugMonitor
-    None,        // 13
-    Some(trap),  // 14 PendSV
-    Some(trap),  // 15 SysTick
-];
+pub static VECTORS: [Option<Handler>; 15 + IRQS] = {
+    let mut v: [Option<Handler>; 15 + IRQS] = [Some(trap); 15 + IRQS];
+    v[0] = Some(reset);
+    // Reserved core entries 7..10 and 13 (table index − 1).
+    v[6] = None;
+    v[7] = None;
+    v[8] = None;
+    v[9] = None;
+    v[12] = None;
+    v[15 + rp::edges::IRQ_NUM as usize] = Some(rp::edges::irq);
+    v
+};
 
 extern "C" {
     static mut __sdata: u32;
@@ -100,15 +86,21 @@ extern "C" {
     static __sidata: u32;
     static mut __sbss: u32;
     static mut __ebss: u32;
+    static __heap_end: u32;
 }
+
+const SCB_VTOR: usize = 0xe000_ed08;
+const SCB_CPACR: usize = 0xe000_ed88;
 
 /// # Safety
 /// Only the boot ROM calls this, once, with the stack set from the table.
 #[no_mangle]
-pub unsafe extern "C" fn reset() -> ! {
+pub unsafe extern "C" fn reset() {
     // The FPU first: the target is eabihf, so any later code may use it.
-    let cpacr = read_volatile(reg::SCB_CPACR as *const u32);
-    write_volatile(reg::SCB_CPACR as *mut u32, cpacr | 0xf << 20);
+    let cpacr = read_volatile(SCB_CPACR as *const u32);
+    write_volatile(SCB_CPACR as *mut u32, cpacr | 0xf << 20);
+    // Our table, whatever the boot ROM left in VTOR.
+    write_volatile(SCB_VTOR as *mut u32, 0x1000_0000);
     asm!("dsb", "isb", options(nostack, preserves_flags));
 
     let mut src = &raw const __sidata;
@@ -123,12 +115,13 @@ pub unsafe extern "C" fn reset() -> ! {
         write_volatile(dst, 0);
         dst = dst.add(1);
     }
+    HEAP.init(&raw const __ebss as usize, &raw const __heap_end as usize);
     main()
 }
 
 /// Parks the core. Not `bkpt`: with no debugger attached that escalates to
 /// HardFault, which is this handler, and a fault inside it locks the core up.
-unsafe extern "C" fn trap() -> ! {
+unsafe extern "C" fn trap() {
     loop {
         asm!("wfi", options(nomem, nostack, preserves_flags));
     }
@@ -143,33 +136,64 @@ fn panic(_: &PanicInfo) -> ! {
 
 // ---------------------------------------------------------------- main
 
+const LED: u32 = 25;
+
+/// The bridge holds the USB rings and the game; a static, not the stack.
+static mut BRIDGE: Bridge = Bridge::new();
+static mut LINE: [u8; LINE_MAX] = [0; LINE_MAX];
+
 fn main() -> ! {
-    unsafe {
-        unreset(reg::RESET_IO_BANK0 | reg::RESET_PADS_BANK0);
-        sio_output(LED);
+    rp::clocks::init();
+    rp::timer::init();
+    rp::gpio::init();
+    link::release_all();
+    rp::gpio::input(LED, false, false);
+    rp::gpio::output(LED);
+
+    // SAFETY: the only references to these statics, taken once here.
+    let b = unsafe { &mut *addr_of_mut!(BRIDGE) };
+    let line = unsafe { &mut *addr_of_mut!(LINE) };
+
+    b.usb.init();
+    b.spi_hz = link::spi_init(1_000_000);
+    rp::edges::enable(link::VSYNC, link::IRQ);
+
+    // The default game. It waits for VSYNC before it drives anything.
+    let (name, rom, mode) = demos::DEMOS[0];
+    if let Some(mode) = kessel_vm::device::VideoMode::from_code(mode) {
+        let _ = b.app.load(name, rom, mode);
     }
+
+    let mut len = 0usize;
+    let mut overflow = false;
     loop {
-        unsafe { write_volatile(reg::SIO_GPIO_OUT_XOR as *mut u32, 1 << LED) };
-        delay(1_000_000);
-    }
-}
-
-unsafe fn unreset(bits: u32) {
-    write_volatile((reg::RESETS_RESET + reg::CLEAR) as *mut u32, bits);
-    while read_volatile(reg::RESETS_RESET_DONE as *const u32) & bits != bits {}
-}
-
-/// Hands GPIO `n` to SIO as an output.
-unsafe fn sio_output(n: usize) {
-    let pad = (reg::PADS_BANK0 + 4 + 4 * n) as *mut u32;
-    let v = read_volatile(pad);
-    write_volatile(pad, (v & !(reg::PAD_OD | reg::PAD_ISO)) | reg::PAD_IE);
-    write_volatile((reg::IO_BANK0 + 8 * n + 4) as *mut u32, reg::FUNCSEL_SIO);
-    write_volatile(reg::SIO_GPIO_OE_SET as *mut u32, 1 << n);
-}
-
-fn delay(cycles: u32) {
-    for _ in 0..cycles {
-        unsafe { asm!("nop", options(nomem, nostack, preserves_flags)) };
+        b.usb.poll();
+        while let Some(c) = b.usb.read_byte() {
+            if c == b'\n' || c == b'\r' {
+                if len == 0 && !overflow {
+                    continue; // an empty line, or the \n of \r\n
+                }
+                if overflow {
+                    b.handle_overflow();
+                } else if let Ok(s) = core::str::from_utf8(&line[..len]) {
+                    b.handle(s);
+                } else {
+                    b.handle("");
+                }
+                len = 0;
+                overflow = false;
+                // A command may have read raw bytes after its line; read the
+                // next line from where it stopped.
+                break;
+            }
+            if len < LINE_MAX - 1 {
+                line[len] = c;
+                len += 1;
+            } else {
+                overflow = true;
+            }
+        }
+        b.app.tick(&mut b.hstx_hz);
+        rp::gpio::put(LED, b.app.running);
     }
 }
