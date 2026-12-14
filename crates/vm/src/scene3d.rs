@@ -24,6 +24,9 @@
 //! the hardware's rule before it is this one's. Only the 2D *lighting* ops do
 //! nothing here; the 3D GPU has no light layer, and a 3D scene lights itself.
 //!
+//! The engine hands the frame to an accelerator backend ([`kessel_3d::Tang`]
+//! today), which writes the words above; the overlay goes to it as `fill`s.
+//!
 //! The picture comes from [`kessel_3d::SoftGpu`] running the words — never from
 //! the engine's own idea of what it drew. The words in [`Scene3d::words`] are
 //! the ones a board would be sent, so what an agent sees on the PC is what
@@ -31,10 +34,9 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-use kessel_3d::cmd;
 #[cfg(feature = "raster")]
 use kessel_3d::SoftGpu;
-use kessel_3d::{clut_from_palette, Gte, TexCache};
+use kessel_3d::{Accelerator, Gte, Tang};
 
 /// What a 3D frame cost, reported in the observation record.
 ///
@@ -57,13 +59,10 @@ pub struct Stats3d {
     pub words: u32,
 }
 
-/// See `Scene3d::new`.
-const WORDS_RESERVE: usize = 8192;
-
 #[derive(Clone)]
 pub struct Scene3d {
     gte: Gte,
-    cache: TexCache,
+    backend: Tang,
     #[cfg(feature = "raster")]
     gpu: SoftGpu,
     /// Which overlay pixels the 2D API drew this frame: one bit a pixel.
@@ -74,7 +73,6 @@ pub struct Scene3d {
     pub(crate) clear: u8,
     /// Argument latches `0xf1..=0xf6`; a command register commits them.
     args: [u16; 8],
-    words: Vec<u32>,
     stats: Stats3d,
 }
 
@@ -82,18 +80,12 @@ impl Scene3d {
     pub fn new(pixels: usize) -> Self {
         Scene3d {
             gte: Gte::new(),
-            cache: TexCache::default(),
+            backend: Tang::new(),
             #[cfg(feature = "raster")]
             gpu: SoftGpu::new(),
             drawn: vec![0; pixels.div_ceil(32)],
             clear: 0,
             args: [0; 8],
-            // A frame's words, reserved up front (32 KB; demo3d peaks near
-            // 8k words) rather than grown by doubling the first time a big
-            // frame comes: on the RP2350 the doubling is a 32 KB block
-            // wanted while the 16 KB one is still held, on a heap the game
-            // has already broken up.
-            words: Vec::with_capacity(WORDS_RESERVE),
             stats: Stats3d::default(),
         }
     }
@@ -171,10 +163,6 @@ impl Scene3d {
         overlay: &[u8],
         width: usize,
     ) {
-        let rgb565 = |i: u8| {
-            let (r, g, b) = palette[i as usize];
-            cmd::to565(r, g, b)
-        };
         let tile = |t: u16| {
             let mut out = [0u8; 32];
             let at = tileset_base.wrapping_add(t.wrapping_mul(32)) as usize;
@@ -183,14 +171,8 @@ impl Scene3d {
             }
             out
         };
-        self.words.clear();
-        self.gte.emit(
-            &mut self.words,
-            &mut self.cache,
-            &tile,
-            &clut_from_palette(palette),
-            rgb565(self.clear),
-        );
+        self.gte
+            .submit(&mut self.backend, &tile, palette, self.clear);
         // The overlay, a run of one colour at a time. A HUD is a few hundred
         // of these; the HSTX link carries over 600 KiB a frame.
         for (y, row) in overlay.chunks_exact(width).enumerate() {
@@ -206,19 +188,13 @@ impl Scene3d {
                 while x < width && self.is_drawn(at + x) && row[x] == c {
                     x += 1;
                 }
-                cmd::fill_rect(
-                    &mut self.words,
-                    start as u16,
-                    y as u16,
-                    (x - start) as u16,
-                    1,
-                    rgb565(c),
-                );
+                self.backend
+                    .fill(start as u16, y as u16, (x - start) as u16, 1, c);
             }
         }
-        cmd::swap(&mut self.words);
+        let frame = self.backend.end();
         #[cfg(feature = "raster")]
-        self.gpu.run(&self.words);
+        self.gpu.run(self.backend.words());
         let g = self.gte.stats();
         // Without the rasterizer, the GPU's own drops are the board's to
         // report (its GPU_STATUS error bit); the engine's are still counted.
@@ -234,8 +210,8 @@ impl Scene3d {
             culled: g.culled,
             dropped: g.dropped + gpu_dropped,
             bad_meshes: g.bad_meshes,
-            tex_overflow: g.tex_overflow,
-            words: self.words.len() as u32,
+            tex_overflow: frame.tex_overflow,
+            words: frame.words,
         };
     }
 
@@ -251,7 +227,7 @@ impl Scene3d {
     /// The last frame's command words — what a board with the FPGA's 3D GPU
     /// would be sent for it.
     pub fn words(&self) -> &[u32] {
-        &self.words
+        self.backend.words()
     }
 
     pub fn stats(&self) -> Stats3d {
@@ -262,6 +238,6 @@ impl Scene3d {
     /// all. For a host whose real GPU lost its memory; the software one never
     /// does.
     pub fn invalidate_textures(&mut self) {
-        self.cache.invalidate();
+        self.backend.invalidate();
     }
 }

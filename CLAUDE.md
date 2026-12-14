@@ -99,12 +99,15 @@ The split follows the PS1's, and the board's:
   words*. The picture always comes from running them, never from the engine's
   own idea of what it drew, so the PC shows what the board would.
 
-**Where this is going** (`docs/accelerator_design.md`, agreed 2026-12-10, not
-yet implemented): there is more than one GPU now, so the console stops speaking
-one GPU's words. The engine will call an `Accelerator` trait; a **backend**
-crate per GPU owns that GPU's words, memory map, formats, limits and software
-model. Until those steps land the code is as described here — but do not add
-new GPU knowledge to `gte`, `scene3d` or the VM. Put it where a backend will be.
+**Where this is going** (`docs/accelerator_design.md`, agreed 2026-12-10):
+there is more than one GPU now, so the console stops speaking one GPU's words.
+The engine calls an `Accelerator` trait (`kessel-3d`'s `accel`, step 1 of the
+design's §8, done); a **backend** per GPU owns that GPU's words, memory map,
+formats, limits and software model. One backend exists, `Tang`, writing the
+words `gte` used to write; what still leaks past the trait (texture memory as a
+sheet reader, the CLUT's transparent entries, the software model run by
+`scene3d`) is step 2. Do not add new GPU knowledge to `gte`, `scene3d` or the
+VM. Put it in a backend.
 
 Decisions that should not be re-litigated:
 
@@ -621,14 +624,16 @@ Kessel3D: the geometry engine and the 3D GPU's reference rasterizer.
 |------|---------|
 | `src/fixed.rs` | Binary angles, the compile-time sine table, `isqrt`, Q14 rotation matrices. |
 | `src/mesh.rs` | The `mesh { }` grammar (OBJ-like) and the big-endian bytes it compiles to. Owns the grammar's meaning, as `bank.rs` does for sound. |
-| `src/gte.rs` | `Gte`: camera, lens, light, fog; transform → light → fog → clip → project; `emit` writes the frame's words. `TexCache` (delta uploads) and `clut_from_palette`. |
+| `src/accel.rs` | The `Accelerator` trait, `Vertex` (with the projective `w`) and `Material`: the frame in the console's units, and the order of calls a backend can rely on. |
+| `src/gte.rs` | `Gte`: camera, lens, light, fog; transform → light → fog → clip → project; `submit` hands the frame to a backend — textures, then the scene. |
+| `src/tang.rs` | `Tang`, tang-verilog's backend: the frame as that GPU's words. `TexCache` (delta uploads) and `clut_from_palette`. |
 | `src/cmd.rs` | Encoders for the GPU's command words, `to565`, and the board's `expand565`. |
 | `src/raster.rs` | `SoftGpu`: executes the words — scene, tiles and their limits, Z, textures, blend. `frame_crc` is the board's `FRAME_CRC`. |
 | `tests/parity.rs` | One scene through every path, pinned to the CRC tang-verilog's model computed. `examples/parity_scene.rs` writes its words to re-check. |
 
 In `kessel-vm`, `src/scene3d.rs` is the device page (`0xf`): argument latches,
-the six commands, and `end_frame`, which builds the words — scene, then overlay
-runs, then `SWAP` — and runs them. `Devices::end_frame` is called by
+the six commands, and `end_frame`, which submits the frame to the backend —
+scene, then overlay runs as `fill`s — and runs the words it wrote. `Devices::end_frame` is called by
 `Vm::run_frame` and after the reset vector.
 
 ### `firmware/` and `crates/uf2` — the RP2350 host
