@@ -88,6 +88,7 @@ fn demo3d_runs_without_breaking_up_the_heap() {
     let mut tr = kessel_xa::Translator::with_capacity(PRIMS_RESERVE, XA_RESERVE);
     // The board's default surface, on a board whose CAPS has it.
     tr.set_mode(Some(kessel_xa::Mode::Qvga));
+    tr.set_perspective(true);
 
     let mut halfway = 0;
     let mut max_words = 0;

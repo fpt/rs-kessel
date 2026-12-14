@@ -61,6 +61,9 @@ const REG_MODE: u32 = 28;
 const F_GOURAUD: u32 = 1;
 const F_TEX: u32 = 2;
 const F_Z: u32 = 8;
+/// xa's `TRI` bit 6: perspective-correct texturing. Each vertex's `{q, z}`
+/// carries q, and its `{v, u}` becomes `{t', s'}` = `{v q, u q} / 2^16`.
+const F_PERSP: u32 = 0x40;
 
 const SCENE_WRITE_Z: u32 = 4;
 
@@ -96,6 +99,8 @@ pub struct Stats {
     /// band is wider (−480..+800 logical); the design narrows the engine's to
     /// fit (§11.2.2). Until then they are dropped, not drawn wrong.
     pub guard_dropped: u32,
+    /// Triangles drawn perspective-correct (see [`Translator::set_perspective`]).
+    pub persp: u32,
     /// Uploads outside tang's texture memory, and words this does not know.
     /// Both are skipped.
     pub unknown: u32,
@@ -159,6 +164,7 @@ pub struct Translator {
     prims: Vec<Prim>,
     parts: Vec<usize>,
     mode: Option<Mode>,
+    persp: bool,
 }
 
 impl Translator {
@@ -169,6 +175,7 @@ impl Translator {
             prims: Vec::new(),
             parts: Vec::new(),
             mode: None,
+            persp: false,
         }
     }
 
@@ -181,6 +188,7 @@ impl Translator {
             prims: Vec::with_capacity(prims),
             parts: Vec::with_capacity(4),
             mode: None,
+            persp: false,
         }
     }
 
@@ -199,6 +207,30 @@ impl Translator {
         self.mode.unwrap_or_default()
     }
 
+    /// Draw textured triangles perspective-correct (xa's `TRI` bit 6), which
+    /// tang cannot: off by default, which is tang's affine picture.
+    ///
+    /// tang's words carry no w, but they carry the console's depth, and the
+    /// console defines that as linear in 1/w: `gte` writes
+    /// `z = 65535 − near·65536 / w`. So `65535 − z` is proportional to 1/w,
+    /// and normalising it per triangle the way xa's model does
+    /// (`gpu_model.py`'s `tri_words`, the largest q exactly 65535) needs
+    /// neither w nor the near plane. Only a triangle with Z has a depth to
+    /// read; one without stays affine, and so does one whose three depths
+    /// are equal, which perspective would not change.
+    ///
+    /// The precision is z's: far away, where `65535 − z` is a few units, the
+    /// ratio between a triangle's corners is coarse — on triangles a few
+    /// pixels across. The real source of q is `Vertex.w` in the accelerator
+    /// trait (`docs/accelerator_design.md` §11.2.1); the words stay the same.
+    pub fn set_perspective(&mut self, on: bool) {
+        self.persp = on;
+    }
+
+    pub fn perspective(&self) -> bool {
+        self.persp
+    }
+
     /// Translates one frame. `out` is appended to.
     pub fn translate(&mut self, tang: &[u32], out: &mut Vec<u32>) -> Stats {
         let Translator {
@@ -206,16 +238,18 @@ impl Translator {
             prims,
             parts,
             mode,
+            persp,
         } = self;
         prims_words.clear();
         prims.clear();
-        translate_with(tang, *mode, out, prims_words, prims, parts)
+        translate_with(tang, *mode, *persp, out, prims_words, prims, parts)
     }
 }
 
 fn translate_with(
     tang: &[u32],
     mode_write: Option<Mode>,
+    persp: bool,
     out: &mut Vec<u32>,
     prims_words: &mut Vec<u32>,
     prims: &mut Vec<Prim>,
@@ -281,8 +315,10 @@ fn translate_with(
                 };
                 i += n;
                 let at = prims_words.len();
-                match tri(words, flags, per, mode, prims_words) {
-                    Some(tiles) => {
+                let persp = persp && flags & F_TEX != 0 && flags & F_Z != 0;
+                match tri(words, flags, per, mode, persp, prims_words) {
+                    Some((tiles, corrected)) => {
+                        st.persp += corrected as u32;
                         prims.push(Prim {
                             at: at as u32,
                             len: (prims_words.len() - at) as u16,
@@ -351,10 +387,18 @@ fn tri(
     flags: u32,
     per: usize,
     mode: Mode,
+    persp: bool,
     out: &mut Vec<u32>,
-) -> Option<Option<Tiles>> {
+) -> Option<(Option<Tiles>, bool)> {
     let scale = mode.scale();
-    out.push(words[0]);
+    // q per vertex, when the triangle is drawn perspective-correct.
+    let q = if persp {
+        let z_at = 1 + (flags & F_GOURAUD != 0) as usize;
+        persp_q(core::array::from_fn(|v| words[1 + v * per + z_at] & 0xFFFF))
+    } else {
+        None
+    };
+    out.push(words[0] | if q.is_some() { F_PERSP << 16 } else { 0 });
     let (mut lx, mut ly, mut hx, mut hy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for v in 0..3 {
         let base = 1 + v * per;
@@ -374,15 +418,43 @@ fn tri(
             out.push(0xFF00_0000 | (words[k] & 0xFF_FFFF));
             k += 1;
         }
+        let qv = q.map_or(0, |q| q[v]);
         if flags & F_Z != 0 {
-            out.push(words[k] & 0xFFFF);
+            out.push(qv << 16 | words[k] & 0xFFFF);
             k += 1;
         }
         if flags & F_TEX != 0 {
-            out.push(words[k]);
+            let uv = words[k];
+            out.push(match q {
+                Some(_) => {
+                    let s = |t: u32| (t * qv + 32768) >> 16;
+                    s(uv >> 16) << 16 | s(uv & 0xFFFF)
+                }
+                None => uv,
+            });
         }
     }
-    Some(clamp_tiles(mode, lx >> 4, ly >> 4, hx >> 4, hy >> 4))
+    let tiles = clamp_tiles(mode, lx >> 4, ly >> 4, hx >> 4, hy >> 4);
+    Some((tiles, q.is_some()))
+}
+
+/// xa's q for three tang depths: `r = 65535 − z` is proportional to 1/w,
+/// and `q = max(1, round(65535 · r / max r))` — `gpu_model.py`'s rule,
+/// rounding half to even as Python's `round` does. `None` when the three
+/// are equal: the triangle is affine already.
+fn persp_q(z: [u32; 3]) -> Option<[u32; 3]> {
+    if z[0] == z[1] && z[1] == z[2] {
+        return None;
+    }
+    // ≥ 1: gte clamps z to 0..=65534.
+    let r = z.map(|z| 65535 - z.min(65534));
+    let max = r[0].max(r[1]).max(r[2]);
+    Some(r.map(|r| {
+        let (n, d) = (65535 * r as u64, max as u64);
+        let (q, rem) = (n / d, n % d);
+        let up = 2 * rem > d || (2 * rem == d && q & 1 == 1);
+        (q + up as u64).max(1) as u32
+    }))
 }
 
 fn clamp_tiles(mode: Mode, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<Tiles> {

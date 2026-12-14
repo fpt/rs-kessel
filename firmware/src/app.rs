@@ -86,6 +86,9 @@ pub struct App {
     /// asked otherwise (`surface vga`), being a quarter of the pixels for
     /// the same picture.
     pub want: kessel_xa::Mode,
+    /// Textured faces perspective-correct (`persp on|off`), which tang's
+    /// picture is not. On: it costs no words on a Z-buffered face.
+    pub persp: bool,
 }
 
 impl App {
@@ -107,6 +110,7 @@ impl App {
                     rects: 0,
                     scenes: 0,
                     guard_dropped: 0,
+                    persp: 0,
                     unknown: 0,
                     words: 0,
                 },
@@ -124,6 +128,7 @@ impl App {
             tr: kessel_xa::Translator::new(),
             caps: 0,
             want: kessel_xa::Mode::Qvga,
+            persp: true,
         }
     }
 
@@ -133,6 +138,12 @@ impl App {
         self.want = want;
         let has = self.caps & regs::CAPS_QVGA != 0;
         self.tr.set_mode(has.then_some(want));
+    }
+
+    /// Perspective-correct textures from the next frame.
+    pub fn set_persp(&mut self, on: bool) {
+        self.persp = on;
+        self.tr.set_perspective(on);
     }
 
     pub fn surface(&self) -> kessel_xa::Mode {
@@ -242,6 +253,7 @@ impl App {
         // and `load` gave the translator a fresh mode.
         self.caps = caps[0];
         self.set_surface(self.want);
+        self.set_persp(self.persp);
         if *hstx_hz == 0 {
             *hstx_hz = link::hstx_on(false, HSTX_DIV);
             self.owns_hstx = true;

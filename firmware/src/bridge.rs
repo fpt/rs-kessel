@@ -25,6 +25,7 @@
 //! input <buttons>    the buttons held from the next frame on (0..255)
 //! surface [vga|qvga] the surface xa draws on: QVGA (320×240, doubled to
 //!                    HDMI) by default where `CAPS` has it, VGA (640×480)
+//! persp [on|off]     perspective-correct textures (on by default)
 //! game               the game's state and its last frame's numbers
 //! diag [log]         why the board last reset (fault, panic or hang), with
 //!                    the USB state and events before it; `log` adds this
@@ -297,6 +298,16 @@ impl Bridge {
                 out!(self, "{{\"ok\":true,\"buttons\":{b}}}\n");
             }
             "game" => self.game(),
+            "persp" => {
+                match arg {
+                    None => {}
+                    Some("on") => self.app.set_persp(true),
+                    Some("off") => self.app.set_persp(false),
+                    Some(_) => return self.error("persp: on | off"),
+                }
+                let on = self.app.persp;
+                out!(self, "{{\"ok\":true,\"persp\":{on}}}\n");
+            }
             "surface" => {
                 use kessel_xa::Mode;
                 match arg {
@@ -384,7 +395,7 @@ impl Bridge {
         out!(
             self,
             "{{\"ok\":true,\"game\":\"{name}\",\"running\":{running},\"frame\":{frame},\"fps\":{fps},\"buttons\":{input},\
-\"surface\":\"{surface}\",\"error\":\"{}\",\"last\":{{\"tang_words\":{},\"words\":{},\"tris\":{},\"rects\":{},\"scenes\":{},\"guard_dropped\":{},\
+\"surface\":\"{surface}\",\"error\":\"{}\",\"last\":{{\"tang_words\":{},\"words\":{},\"tris\":{},\"rects\":{},\"scenes\":{},\"guard_dropped\":{},\"persp\":{},\
 \"packets\":{},\"waits\":{},\"max_words\":{},\"run_us\":{},\"send_us\":{}}},\"heap\":{{\"used\":{used},\"peak\":{peak},\"size\":{size}}}}}\n",
             json_escape(&err),
             s.tang_words,
@@ -393,6 +404,7 @@ impl Bridge {
             s.xa.rects,
             s.xa.scenes,
             s.xa.guard_dropped,
+            s.xa.persp,
             s.packets,
             s.waits,
             s.max_words,

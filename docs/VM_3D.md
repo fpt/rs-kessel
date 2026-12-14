@@ -200,6 +200,14 @@ There xa's model draws demo3d and gates exactly as `kessel shot` does, pixel
 for pixel. `kessel send --cmd "surface vga"` draws at 2× on the 640×480
 surface instead; an older bitstream gets that anyway.
 
+Textured faces are drawn **perspective-correct** there (xa's `TRI` bit 6),
+which tang — and so `kessel shot` — is not: a floor's checkerboard stays
+straight instead of bending along the triangles' edges. That is the one
+place the board's picture is deliberately not the PC's. The translation
+takes each corner's 1/w from its depth, which the console defines as linear
+in 1/w, so it costs no words. `kessel send --cmd "persp off"` shows the
+affine picture, the PC's.
+
 ```text
 make firmware-flash                 # once: a Pico 2 held in BOOTSEL
 kessel send games/gates.lua         # compile here, run there
@@ -213,6 +221,6 @@ without a board:
 
 ```text
 kessel shot games/gates.lua -n 90 --words gates.tang
-cargo run -p kessel-xa --example translate_words -- --qvga gates.tang gates.xa
+cargo run -p kessel-xa --example translate_words -- --qvga --persp gates.tang gates.xa
 tools/xa_render.py gates.xa gates.ppm      # xa-pico-gpu's own model, 320×240
 ```
