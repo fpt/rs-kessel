@@ -115,25 +115,86 @@ impl Binding {
     }
 }
 
-/// One primitive of the scene, already in xa's words.
+/// The tiles a primitive covers, `(x0, y0, x1, y1)` inclusive: 20×15 of them.
+type Tiles = (u8, u8, u8, u8);
+
+/// One primitive of the scene, already in xa's words. Small on purpose: a
+/// frame holds one per triangle, and on the RP2350 the list is a sizeable
+/// share of the heap.
 struct Prim {
     /// Index into the frame's word buffer.
-    at: usize,
-    len: usize,
+    at: u32,
+    len: u16,
     tex: Option<Binding>,
-    /// Device-pixel bounding box, clamped to the screen; `None` off screen.
-    tiles: Option<(usize, usize, usize, usize)>,
+    /// Tiles covered, clamped to the screen; `None` off screen.
+    tiles: Option<Tiles>,
 }
 
-/// Translates one frame. `out` is appended to.
+/// Translates one frame. `out` is appended to. A [`Translator`] used once:
+/// a host that translates every frame keeps one instead.
 pub fn translate(tang: &[u32], out: &mut Vec<u32>) -> Stats {
+    Translator::default().translate(tang, out)
+}
+
+/// The translation's working buffers, kept from frame to frame.
+///
+/// They are as large as the frame's primitives, and a fresh set each frame
+/// is a set of allocations growing by doubling, every frame, on a heap the
+/// RP2350's game shares with them: kept, they reach the largest frame's size
+/// once and stay there.
+#[derive(Default)]
+pub struct Translator {
+    prims_words: Vec<u32>,
+    prims: Vec<Prim>,
+    parts: Vec<usize>,
+}
+
+impl Translator {
+    /// No buffers yet: they grow with the first frames.
+    pub const fn new() -> Translator {
+        Translator {
+            prims_words: Vec::new(),
+            prims: Vec::new(),
+            parts: Vec::new(),
+        }
+    }
+
+    /// Room for `prims` primitives of about `words` words in all, reserved
+    /// now — while the heap still has the gaps — rather than at a frame that
+    /// first needs it.
+    pub fn with_capacity(prims: usize, words: usize) -> Translator {
+        Translator {
+            prims_words: Vec::with_capacity(words),
+            prims: Vec::with_capacity(prims),
+            parts: Vec::with_capacity(4),
+        }
+    }
+
+    /// Translates one frame. `out` is appended to.
+    pub fn translate(&mut self, tang: &[u32], out: &mut Vec<u32>) -> Stats {
+        let Translator {
+            prims_words,
+            prims,
+            parts,
+        } = self;
+        prims_words.clear();
+        prims.clear();
+        translate_with(tang, out, prims_words, prims, parts)
+    }
+}
+
+fn translate_with(
+    tang: &[u32],
+    out: &mut Vec<u32>,
+    prims_words: &mut Vec<u32>,
+    prims: &mut Vec<Prim>,
+    parts: &mut Vec<usize>,
+) -> Stats {
     let start = out.len();
     let mut st = Stats::default();
     // Primitives are encoded into `prims_words` and emitted at SWAP, so that
     // the overlay can join the scene and the scene can be split knowing what
     // comes after.
-    let mut prims_words: Vec<u32> = Vec::new();
-    let mut prims: Vec<Prim> = Vec::new();
     let mut scene: Option<u32> = None; // the scene's BEGIN_SCENE word
     let mut bound: Option<Binding> = None;
 
@@ -184,11 +245,11 @@ pub fn translate(tang: &[u32], out: &mut Vec<u32>) -> Stats {
                 };
                 i += n;
                 let at = prims_words.len();
-                match tri(words, flags, per, &mut prims_words) {
+                match tri(words, flags, per, prims_words) {
                     Some(tiles) => {
                         prims.push(Prim {
-                            at,
-                            len: prims_words.len() - at,
+                            at: at as u32,
+                            len: (prims_words.len() - at) as u16,
                             tex: if flags & F_TEX != 0 { bound } else { None },
                             tiles,
                         });
@@ -218,7 +279,7 @@ pub fn translate(tang: &[u32], out: &mut Vec<u32>) -> Stats {
                 prims_words.push((y0 as u32) << 16 | x0 as u32);
                 prims_words.push((y1 as u32) << 16 | x1 as u32);
                 prims.push(Prim {
-                    at,
+                    at: at as u32,
                     len: 3,
                     tex: None,
                     tiles: clamp_tiles(x0, y0, x1, y1),
@@ -226,7 +287,7 @@ pub fn translate(tang: &[u32], out: &mut Vec<u32>) -> Stats {
                 st.rects += 1;
             }
             SWAP => {
-                emit_scene(scene.take(), &prims, &prims_words, out, &mut st);
+                emit_scene(scene.take(), prims, prims_words, parts, out, &mut st);
                 prims.clear();
                 prims_words.clear();
                 out.push(SWAP << 24);
@@ -240,7 +301,7 @@ pub fn translate(tang: &[u32], out: &mut Vec<u32>) -> Stats {
     }
     // A frame cut short of its SWAP still draws what it had.
     if !prims.is_empty() || scene.is_some() {
-        emit_scene(scene, &prims, &prims_words, out, &mut st);
+        emit_scene(scene, prims, prims_words, parts, out, &mut st);
     }
     st.words = (out.len() - start) as u32;
     st
@@ -249,12 +310,7 @@ pub fn translate(tang: &[u32], out: &mut Vec<u32>) -> Stats {
 /// One tang `TRI` in xa's words: coordinates doubled, colour gains an alpha,
 /// Z gains a (zero) q. Returns the tiles it covers, or `None` (and writes a
 /// partial primitive the caller truncates) when a vertex is past the band.
-fn tri(
-    words: &[u32],
-    flags: u32,
-    per: usize,
-    out: &mut Vec<u32>,
-) -> Option<Option<(usize, usize, usize, usize)>> {
+fn tri(words: &[u32], flags: u32, per: usize, out: &mut Vec<u32>) -> Option<Option<Tiles>> {
     out.push(words[0]);
     let (mut lx, mut ly, mut hx, mut hy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for v in 0..3 {
@@ -286,11 +342,11 @@ fn tri(
     Some(clamp_tiles(lx >> 4, ly >> 4, hx >> 4, hy >> 4))
 }
 
-fn clamp_tiles(x0: i32, y0: i32, x1: i32, y1: i32) -> Option<(usize, usize, usize, usize)> {
+fn clamp_tiles(x0: i32, y0: i32, x1: i32, y1: i32) -> Option<Tiles> {
     if x1 < 0 || y1 < 0 || x0 >= DEVICE_W || y0 >= DEVICE_H {
         return None;
     }
-    let c = |v: i32, hi: i32| (v.clamp(0, hi - 1) / 32) as usize;
+    let c = |v: i32, hi: i32| (v.clamp(0, hi - 1) / 32) as u8;
     Some((
         c(x0, DEVICE_W),
         c(y0, DEVICE_H),
@@ -304,6 +360,7 @@ fn emit_scene(
     begin: Option<u32>,
     prims: &[Prim],
     words: &[u32],
+    parts: &mut Vec<usize>,
     out: &mut Vec<u32>,
     st: &mut Stats,
 ) {
@@ -312,7 +369,7 @@ fn emit_scene(
     let begin = begin.unwrap_or(BEGIN_SCENE << 24);
 
     // Plan the parts first: each part's flags depend on whether one follows.
-    let mut parts: Vec<usize> = Vec::new(); // start index of each part
+    parts.clear(); // start index of each part
     {
         let mut count = 0u32;
         let mut table: Vec<Binding> = Vec::new();
@@ -321,7 +378,9 @@ fn emit_scene(
         for (k, p) in prims.iter().enumerate() {
             let new_binding = p.tex.is_some_and(|b| !table.contains(&b));
             let tile_full = p.tiles.is_some_and(|(x0, y0, x1, y1)| {
-                (y0..=y1).any(|ty| (x0..=x1).any(|tx| tiles[ty * TILES_X + tx] >= TILE_MAX))
+                (y0 as usize..=y1 as usize).any(|ty| {
+                    (x0 as usize..=x1 as usize).any(|tx| tiles[ty * TILES_X + tx] >= TILE_MAX)
+                })
             });
             if count == SCENE_MAX || (new_binding && table.len() == TABLE) || tile_full {
                 parts.push(k);
@@ -336,8 +395,8 @@ fn emit_scene(
                 }
             }
             if let Some((x0, y0, x1, y1)) = p.tiles {
-                for ty in y0..=y1 {
-                    for tx in x0..=x1 {
+                for ty in y0 as usize..=y1 as usize {
+                    for tx in x0 as usize..=x1 as usize {
                         tiles[ty * TILES_X + tx] += 1;
                     }
                 }
@@ -371,7 +430,8 @@ fn emit_scene(
                     current = Some(idx);
                 }
             }
-            out.extend_from_slice(&words[p.at..p.at + p.len]);
+            let at = p.at as usize;
+            out.extend_from_slice(&words[at..at + p.len as usize]);
         }
         out.push(END_SCENE << 24);
         st.scenes += 1;

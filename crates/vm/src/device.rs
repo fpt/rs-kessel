@@ -884,7 +884,7 @@ impl Devices {
                 // cls clears the scene to a colour and wipes the overlay.
                 0x1 if reg == 0x6 => {
                     scene.clear = val as u8;
-                    scene.drawn.fill(false);
+                    scene.clear_drawn();
                     return;
                 }
                 _ => {}
@@ -1587,7 +1587,7 @@ impl Devices {
     /// On Kessel3D, note that the 2D API drew pixel `at` of the overlay.
     fn mark_drawn(&mut self, at: usize) {
         if let Some(scene) = self.scene3d.as_mut() {
-            scene.drawn[at] = true;
+            scene.mark_drawn(at);
         }
     }
 

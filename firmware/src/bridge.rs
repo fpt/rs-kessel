@@ -24,6 +24,11 @@
 //! run | stop         resume / pause the game
 //! input <buttons>    the buttons held from the next frame on (0..255)
 //! game               the game's state and its last frame's numbers
+//! diag [log]         why the board last reset (fault, panic or hang), with
+//!                    the USB state and events before it; `log` adds this
+//!                    life's USB events
+//! diag fault|panic|hang|stack|reboot
+//!                    die on purpose, to check the record (the board resets)
 //! ```
 //!
 //! Every command that drives the FPGA pauses the game first: a probe and a
@@ -39,6 +44,7 @@ use kessel_xa::hstx;
 
 use crate::app::App;
 use crate::demos;
+use crate::diag;
 use crate::link::{self, CIPO, COPI, CS, HSTX_CLK, HSTX_D0, IRQ, RESET, SCK, VSYNC};
 use crate::rp::{self, edges, gpio, timer};
 use crate::usb::Usb;
@@ -273,6 +279,11 @@ impl Bridge {
             }
             "stop" => {
                 self.app.pause();
+                if self.app.owns_hstx {
+                    link::hstx_off();
+                    self.hstx_hz = 0;
+                    self.app.owns_hstx = false;
+                }
                 out!(self, "{{\"ok\":true}}\n");
             }
             "input" => {
@@ -284,6 +295,7 @@ impl Bridge {
                 out!(self, "{{\"ok\":true,\"buttons\":{b}}}\n");
             }
             "game" => self.game(),
+            "diag" => self.diag(arg),
             _ => self.error("unknown command"),
         }
     }
@@ -350,7 +362,7 @@ impl Bridge {
             self,
             "{{\"ok\":true,\"game\":\"{name}\",\"running\":{running},\"frame\":{frame},\"fps\":{fps},\"buttons\":{input},\
 \"error\":\"{}\",\"last\":{{\"tang_words\":{},\"words\":{},\"tris\":{},\"rects\":{},\"scenes\":{},\"guard_dropped\":{},\
-\"packets\":{},\"waits\":{},\"run_us\":{},\"send_us\":{}}},\"heap\":{{\"used\":{used},\"peak\":{peak},\"size\":{size}}}}}\n",
+\"packets\":{},\"waits\":{},\"max_words\":{},\"run_us\":{},\"send_us\":{}}},\"heap\":{{\"used\":{used},\"peak\":{peak},\"size\":{size}}}}}\n",
             json_escape(&err),
             s.tang_words,
             s.xa.words,
@@ -360,9 +372,39 @@ impl Bridge {
             s.xa.guard_dropped,
             s.packets,
             s.waits,
+            s.max_words,
             s.run_us,
             s.send_us
         );
+    }
+
+    fn diag(&mut self, arg: Option<&str>) {
+        let die = |what: &str| matches!(what, "fault" | "panic" | "hang" | "stack" | "reboot");
+        match arg {
+            None | Some("log") => diag::report(&mut self.usb, arg.is_some()),
+            Some(what) if die(what) => {
+                out!(self, "{{\"ok\":true,\"dying\":\"{what}\"}}\n");
+                self.usb.flush();
+                link::release_all();
+                match what {
+                    // An undefined instruction: a UsageFault, escalated.
+                    "fault" => unsafe {
+                        core::arch::asm!("udf #0");
+                    },
+                    "panic" => panic!("diag panic"),
+                    // Spin without feeding the watchdog.
+                    "hang" => loop {
+                        core::hint::spin_loop();
+                    },
+                    "stack" => {
+                        let _ = recurse(0);
+                    }
+                    _ => diag::requested_reboot(),
+                }
+                diag::requested_reboot();
+            }
+            _ => self.error("diag: [log | fault | panic | hang | stack | reboot]"),
+        }
     }
 
     fn demo(&mut self, name: Option<&str>) {
@@ -711,6 +753,8 @@ impl Bridge {
 
     fn hstx(&mut self, arg: Option<&str>, a_div: Option<&str>) {
         let div = atol(a_div);
+        // The bridge's link from here on, whatever the game did with it.
+        self.app.owns_hstx = false;
         match arg {
             Some("off") => {
                 link::hstx_off();
@@ -935,4 +979,16 @@ fn json_escape(s: &str) -> String {
         }
     }
     o
+}
+
+/// Grows the stack until `MSPLIM` stops it: `diag stack`. The depth check
+/// is a formality (32 KB runs out long before it) that keeps the recursion
+/// from being an unconditional one the compiler may assume never returns.
+#[inline(never)]
+fn recurse(n: u32) -> u32 {
+    let pad = core::hint::black_box([n; 64]);
+    if n > 1_000_000 {
+        return pad[0];
+    }
+    pad[n as usize % 64].wrapping_add(recurse(n + 1))
 }

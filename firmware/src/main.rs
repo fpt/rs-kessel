@@ -18,6 +18,8 @@
 //! - [`usb`]: a CDC-ACM device.
 //! - [`link`]: SPI, HSTX and the harness pins.
 //! - [`heap`]: the allocator the VM's `alloc` needs.
+//! - [`diag`]: the watchdog, and a record of the last fault, panic or hang
+//!   that survives the reset (the bridge's `diag` command).
 //!
 //! `make firmware` builds it and packs the UF2 with `kessel-uf2`.
 
@@ -29,6 +31,7 @@ extern crate alloc;
 mod app;
 mod bridge;
 mod demos;
+mod diag;
 mod heap;
 mod link;
 mod rp;
@@ -68,10 +71,10 @@ const IRQS: usize = 52;
 #[no_mangle]
 #[used]
 pub static VECTORS: [Option<Handler>; 15 + IRQS] = {
-    let mut v: [Option<Handler>; 15 + IRQS] = [Some(trap); 15 + IRQS];
+    // Every exception records itself and resets through the watchdog.
+    let mut v: [Option<Handler>; 15 + IRQS] = [Some(diag::fault_entry); 15 + IRQS];
     v[0] = Some(reset);
-    // Reserved core entries 7..10 and 13 (table index − 1).
-    v[6] = None;
+    // Reserved core entries 8..10 and 13 (table index − 1); 7 is SecureFault.
     v[7] = None;
     v[8] = None;
     v[9] = None;
@@ -96,11 +99,15 @@ const SCB_CPACR: usize = 0xe000_ed88;
 /// Only the boot ROM calls this, once, with the stack set from the table.
 #[no_mangle]
 pub unsafe extern "C" fn reset() {
+    diag::watchdog_stop();
     // The FPU first: the target is eabihf, so any later code may use it.
     let cpacr = read_volatile(SCB_CPACR as *const u32);
     write_volatile(SCB_CPACR as *mut u32, cpacr | 0xf << 20);
     // Our table, whatever the boot ROM left in VTOR.
     write_volatile(SCB_VTOR as *mut u32, 0x1000_0000);
+    // The stack may not grow into the heap: past __heap_end is a UsageFault
+    // (STKOF), recorded by diag, rather than a corrupted free list.
+    asm!("msr MSPLIM, {}", in(reg) &raw const __heap_end as usize, options(nomem, nostack, preserves_flags));
     asm!("dsb", "isb", options(nostack, preserves_flags));
 
     let mut src = &raw const __sidata;
@@ -115,23 +122,16 @@ pub unsafe extern "C" fn reset() {
         write_volatile(dst, 0);
         dst = dst.add(1);
     }
+    diag::boot();
     HEAP.init(&raw const __ebss as usize, &raw const __heap_end as usize);
     main()
 }
 
-/// Parks the core. Not `bkpt`: with no debugger attached that escalates to
-/// HardFault, which is this handler, and a fault inside it locks the core up.
-unsafe extern "C" fn trap() {
-    loop {
-        asm!("wfi", options(nomem, nostack, preserves_flags));
-    }
-}
-
+/// Records where and why, then resets through the watchdog: the next boot's
+/// `diag` reports it.
 #[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
-    loop {
-        unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
-    }
+fn panic(info: &PanicInfo) -> ! {
+    diag::panic(info)
 }
 
 // ---------------------------------------------------------------- main
@@ -145,6 +145,7 @@ static mut LINE: [u8; LINE_MAX] = [0; LINE_MAX];
 fn main() -> ! {
     rp::clocks::init();
     rp::timer::init();
+    diag::watchdog_start();
     rp::gpio::init();
     link::release_all();
     rp::gpio::input(LED, false, false);
@@ -166,20 +167,27 @@ fn main() -> ! {
 
     let mut len = 0usize;
     let mut overflow = false;
+    let mut blink_at = 0u64;
     loop {
+        diag::stage(diag::S_POLL);
         b.usb.poll();
         while let Some(c) = b.usb.read_byte() {
             if c == b'\n' || c == b'\r' {
                 if len == 0 && !overflow {
                     continue; // an empty line, or the \n of \r\n
                 }
+                diag::stage(diag::S_CMD);
                 if overflow {
+                    diag::cmd("<overflow>");
                     b.handle_overflow();
                 } else if let Ok(s) = core::str::from_utf8(&line[..len]) {
+                    diag::cmd(s);
                     b.handle(s);
                 } else {
+                    diag::cmd("<not utf-8>");
                     b.handle("");
                 }
+                diag::stage(diag::S_IDLE);
                 len = 0;
                 overflow = false;
                 // A command may have read raw bytes after its line; read the
@@ -194,6 +202,17 @@ fn main() -> ! {
             }
         }
         b.app.tick(&mut b.hstx_hz);
-        rp::gpio::put(LED, b.app.running);
+
+        // The LED is the loop's heartbeat, not the game's state: it blinks
+        // only while this loop runs — fast with a game running, slow without
+        // — so a board that stops answering shows at a glance whether the
+        // core is alive (USB wedged) or not (the watchdog will reset it).
+        let now = rp::timer::now_us();
+        if now >= blink_at {
+            rp::gpio::toggle(LED);
+            blink_at = now + if b.app.running { 100_000 } else { 500_000 };
+            let (used, peak, _) = HEAP.stats();
+            diag::alive((now / 1000) as u32, used as u32, peak as u32);
+        }
     }
 }

@@ -475,20 +475,29 @@ impl Gte {
         clut: &[u16; 256],
         clear: u16,
     ) {
-        let mut semi = core::mem::take(&mut self.semi);
-        let opaque = core::mem::take(&mut self.opaque);
+        // The queues are walked where they are, never moved out or collected
+        // into a new list: they keep their capacity from frame to frame, so
+        // a steady scene allocates nothing here. On the RP2350 a fresh
+        // queue grown by doubling every frame broke the heap into pieces
+        // until a frame could not get the block it needed.
+        let Gte {
+            opaque,
+            semi,
+            stats,
+            ..
+        } = self;
         // Far to near; equal depths keep the order they were drawn in.
         semi.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let order: Vec<Tri> = opaque.into_iter().chain(semi.iter().map(|s| s.2)).collect();
+        let order = || opaque.iter().copied().chain(semi.iter().map(|s| s.2));
 
         // Uploads must land before the scene that samples them.
         let mut bases: Vec<(TexKey, Option<u32>)> = Vec::new();
-        for t in &order {
+        for t in order() {
             if let Some(key) = t.tex {
                 if !bases.iter().any(|(k, _)| *k == key) {
                     let base = cache.ensure(key, tile, out);
                     if base.is_none() {
-                        self.stats.tex_overflow += 1;
+                        stats.tex_overflow += 1;
                     }
                     bases.push((key, base));
                 }
@@ -497,8 +506,7 @@ impl Gte {
         cmd::clut_write(out, 0, clut);
         cmd::begin_scene(out, cmd::SCENE_CLEAR | cmd::SCENE_CLEAR_Z, clear);
         let mut bound: Option<TexState> = None;
-        for t in &order {
-            let mut t = *t;
+        for mut t in order() {
             if let Some(key) = t.tex {
                 match bases.iter().find(|(k, _)| *k == key).and_then(|(_, b)| *b) {
                     Some(base) => {
@@ -520,9 +528,13 @@ impl Gte {
                 }
             }
             cmd::tri(out, t.flags, t.color, &t.vs);
-            self.stats.tris += 1;
+            stats.tris += 1;
         }
         cmd::end_scene(out);
+        // Emitted once: a second `emit` before the next frame draws nothing,
+        // as it did when the queues were taken.
+        opaque.clear();
+        semi.clear();
     }
 }
 

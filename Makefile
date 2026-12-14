@@ -1,5 +1,5 @@
 .PHONY: help build build-headless install uninstall test fmt fmt-fix clean play mcp \
-        android android-install android-test android-deps firmware firmware-flash
+        android android-install android-test android-deps firmware firmware-flash firmware-soak
 
 # Install location (override with: make install PREFIX=/usr/local)
 PREFIX ?= $(HOME)
@@ -26,6 +26,7 @@ help:
 	@echo ""
 	@echo "  make firmware        - Build the RP2350 host firmware and pack it to UF2"
 	@echo "  make firmware-flash  - ...and copy it to a Pico 2 held in BOOTSEL (\$$PICO_DRIVE)"
+	@echo "  make firmware-soak   - run a game on the firmware's heap, on the PC: no OOM, no growth"
 	@echo ""
 
 build:
@@ -113,6 +114,11 @@ PICO_DRIVE ?= /Volumes/RP2350
 firmware:
 	@cd firmware && cargo build --release
 	@cd crates && cargo run -q --release -p kessel-uf2 --bin elf2uf2 -- ../$(FW_ELF) ../$(FW_UF2)
+
+# The firmware's allocator over a board-sized arena, running demo3d as the
+# firmware does: catches a heap that breaks up before a board does.
+firmware-soak:
+	@cd firmware/soak && cargo test --release
 
 # The boot ROM reboots into the image once the copy finishes.
 firmware-flash: firmware

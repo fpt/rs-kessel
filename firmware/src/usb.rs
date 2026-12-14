@@ -12,8 +12,23 @@
 //! control, buffers) are the RP2350 datasheet's §12.7, the same block as the
 //! RP2040's with `MAIN_CTRL.PHY_ISO` added. A buffer control word is written
 //! in two steps, AVAILABLE last, because the controller runs on clk_usb.
+//!
+//! The data toggles are tracked here, in software (`out_pid`, `in_pid`), and
+//! a toggle that slips leaves the host retrying one packet forever while the
+//! device stays enumerated — the bench's hang looked exactly like that. So
+//! every poll mirrors the endpoint state into the diagnostic record, the
+//! endpoints' events go into its log, and two wedges are detected and
+//! recovered from by a soft reconnect ([`Usb::reconnect`]), which re-runs
+//! enumeration and so resets both toggles on both sides:
+//!
+//! - **OUT**: the controller keeps reporting `DATA_SEQ_ERROR` (the host's
+//!   packet does not carry the PID the buffer was armed with) and no OUT
+//!   packet has completed for [`OUT_WEDGE_US`].
+//! - **IN**: a reply has waited for the host for [`IN_WEDGE_US`] while the
+//!   port is open.
 
-use crate::rp::{self, rd, resets, wr};
+use crate::diag;
+use crate::rp::{self, rd, resets, timer, wr};
 
 const DPRAM: usize = 0x5010_0000;
 const REGS: usize = 0x5011_0000;
@@ -29,6 +44,18 @@ const USB_PWR: usize = REGS + 0x78;
 
 const SIE_SETUP_REC: u32 = 1 << 17;
 const SIE_BUS_RESET: u32 = 1 << 19;
+const SIE_PULLUP_EN: u32 = 1 << 16;
+const SIE_DATA_SEQ_ERROR: u32 = 1 << 31;
+/// DATA_SEQ, RX_TIMEOUT, RX_OVERFLOW, BIT_STUFF and CRC errors: all
+/// write-one-to-clear.
+const SIE_ERRORS: u32 = 1 << 31 | 1 << 27 | 1 << 26 | 1 << 25 | 1 << 24;
+
+/// Sequence errors with no OUT packet completing for this long: wedged.
+const OUT_WEDGE_US: u64 = 500_000;
+/// Sequence errors it takes, so one stray error is not a wedge.
+const OUT_WEDGE_ERRORS: u32 = 3;
+/// A reply waiting this long for an open port to read it: wedged.
+const IN_WEDGE_US: u64 = 5_000_000;
 
 // Endpoint control (DPRAM): EPn IN at 8n, OUT at 8n + 4.
 const EP_ENABLE: u32 = 1 << 31;
@@ -137,6 +164,12 @@ pub struct Usb {
     pub dtr: bool,
     rx: Ring<RX_SIZE>,
     tx: Ring<TX_SIZE>,
+    /// When an OUT packet last completed, and when the armed IN packet was.
+    last_out_us: u64,
+    last_in_us: u64,
+    in_busy_since_us: u64,
+    /// Sequence errors since the last OUT packet completed.
+    seq_since_out: u32,
 }
 
 fn ep_ctrl(addr: usize, v: u32) {
@@ -186,6 +219,10 @@ impl Usb {
             dtr: false,
             rx: Ring::new(),
             tx: Ring::new(),
+            last_out_us: 0,
+            last_in_us: 0,
+            in_busy_since_us: 0,
+            seq_since_out: 0,
         }
     }
 
@@ -205,7 +242,73 @@ impl Usb {
         );
         ep_ctrl(0x14, EP_ENABLE | EP_INT_1BUF | EP_BULK | EP2_OUT_BUF as u32);
         ep_ctrl(0x10, EP_ENABLE | EP_INT_1BUF | EP_BULK | EP2_IN_BUF as u32);
-        rp::set(SIE_CTRL, 1 << 16); // PULLUP_EN: the host sees us now
+        rp::set(SIE_CTRL, SIE_PULLUP_EN); // the host sees us now
+    }
+
+    /// Drops off the bus and comes back, so the host enumerates again: the
+    /// way out of a wedged endpoint, since a fresh SET_CONFIGURATION resets
+    /// the data toggles on both sides. Anything queued either way is lost.
+    fn reconnect(&mut self, why: u32) {
+        diag::count(diag::C_USB_RECOVER);
+        diag::log(diag::E_RECOVER, why);
+        self.mirror();
+        rp::clr(SIE_CTRL, SIE_PULLUP_EN);
+        // Every buffer back to the CPU: nothing left armed from before.
+        for k in (0x80..0x100).step_by(4) {
+            wr(DPRAM + k, 0);
+        }
+        self.configured = false;
+        self.pending_addr = None;
+        self.out_armed = false;
+        self.in_busy = false;
+        self.in_zlp = false;
+        self.ctl = &[];
+        self.ctl_read = false;
+        self.line_coding_out = false;
+        self.seq_since_out = 0;
+        self.rx.head = 0;
+        self.rx.len = 0;
+        self.tx.head = 0;
+        self.tx.len = 0;
+        wr(ADDR_ENDP, 0);
+        // Long enough for the host to see the disconnect.
+        timer::delay_ms(100);
+        rp::set(SIE_CTRL, SIE_PULLUP_EN);
+    }
+
+    /// The endpoint state, into the diagnostic record.
+    fn mirror(&self) {
+        let flags = [
+            (self.configured, diag::F_CONFIGURED),
+            (self.out_armed, diag::F_OUT_ARMED),
+            (self.in_busy, diag::F_IN_BUSY),
+            (self.in_zlp, diag::F_IN_ZLP),
+            (self.out_pid, diag::F_OUT_PID),
+            (self.in_pid, diag::F_IN_PID),
+            (self.dtr, diag::F_DTR),
+            (self.ctl_read, diag::F_CTL_READ),
+        ]
+        .iter()
+        .fold(0, |f, &(on, bit)| if on { f | bit } else { f });
+        let ms = |us: u64| (us / 1000) as u32;
+        diag::usb(diag::U_FLAGS, flags);
+        diag::usb(diag::U_RX, self.rx.len as u32);
+        diag::usb(diag::U_TX, self.tx.len as u32);
+        diag::usb(diag::U_SIE, rd(SIE_STATUS));
+        diag::usb(diag::U_BC_EP0_IN, rd(DPRAM + 0x80));
+        diag::usb(diag::U_BC_EP0_OUT, rd(DPRAM + 0x84));
+        diag::usb(diag::U_BC_EP2_IN, rd(DPRAM + 0x90));
+        diag::usb(diag::U_BC_EP2_OUT, rd(DPRAM + 0x94));
+        diag::usb(diag::U_LAST_OUT_MS, ms(self.last_out_us));
+        diag::usb(diag::U_LAST_IN_MS, ms(self.last_in_us));
+        diag::usb(
+            diag::U_IN_BUSY_MS,
+            if self.in_busy {
+                ms(self.in_busy_since_us)
+            } else {
+                0
+            },
+        );
     }
 
     // ------------------------------------------------------------ data
@@ -254,7 +357,9 @@ impl Usb {
         let pid = if self.in_pid { BUF_DATA1 } else { 0 };
         self.in_pid = !self.in_pid;
         arm(0x90, n as u32 | BUF_FULL | BUF_LAST | pid);
+        diag::log(diag::E_ARM_IN, n as u32 | ((pid != 0) as u32) << 8);
         self.in_busy = true;
+        self.in_busy_since_us = timer::now_us();
         self.in_zlp = n == 64 && self.tx.len == 0;
     }
 
@@ -262,6 +367,7 @@ impl Usb {
         if self.configured && !self.out_armed && self.rx.free() >= 64 {
             let pid = if self.out_pid { BUF_DATA1 } else { 0 };
             arm(0x94, 64 | BUF_LAST | pid);
+            diag::log(diag::E_ARM_OUT, (pid != 0) as u32);
             self.out_armed = true;
         }
     }
@@ -269,8 +375,27 @@ impl Usb {
     // ------------------------------------------------------------ events
 
     pub fn poll(&mut self) {
+        diag::feed();
         let st = rd(SIE_STATUS);
+        let err = st & SIE_ERRORS;
+        if err != 0 {
+            wr(SIE_STATUS, err);
+            if err & SIE_DATA_SEQ_ERROR != 0 {
+                diag::count(diag::C_SEQ_ERROR);
+                self.seq_since_out += 1;
+            }
+            if err & !SIE_DATA_SEQ_ERROR != 0 {
+                diag::count(diag::C_USB_ERROR);
+            }
+            // The error bits, and the EP2 OUT buffer control they met.
+            diag::log(
+                diag::E_SIE_ERROR,
+                err >> 24 | (rd(DPRAM + 0x94) & 0xffff) << 8,
+            );
+        }
         if st & SIE_BUS_RESET != 0 {
+            diag::count(diag::C_BUS_RESET);
+            diag::log(diag::E_BUS_RESET, 0);
             wr(SIE_STATUS, SIE_BUS_RESET);
             wr(ADDR_ENDP, 0);
             self.configured = false;
@@ -280,19 +405,26 @@ impl Usb {
         }
         if st & SIE_SETUP_REC != 0 {
             wr(SIE_STATUS, SIE_SETUP_REC);
+            diag::count(diag::C_SETUP);
             self.setup();
         }
         let bs = rd(BUFF_STATUS);
         if bs != 0 {
             wr(BUFF_STATUS, bs);
             if bs & 1 != 0 {
+                diag::log(diag::E_EP0_IN, 0);
                 self.ep0_in_done();
             }
             if bs & 2 != 0 {
+                diag::log(diag::E_EP0_OUT, 0);
                 self.ep0_out_done();
             }
             if bs & 1 << 4 != 0 {
+                diag::count(diag::C_IN);
+                // The PID of the packet that went: the one before the flip.
+                diag::log(diag::E_IN, !self.in_pid as u32);
                 self.in_busy = false;
+                self.last_in_us = timer::now_us();
             }
             if bs & 1 << 5 != 0 {
                 let n = (rd(DPRAM + 0x94) & 0x3ff) as usize;
@@ -301,12 +433,29 @@ impl Usb {
                 for &b in &pkt[..n.min(64)] {
                     self.rx.push(b);
                 }
+                diag::count(diag::C_OUT);
+                diag::log(diag::E_OUT, n as u32 | (self.out_pid as u32) << 8);
                 self.out_pid = !self.out_pid;
                 self.out_armed = false;
+                self.last_out_us = timer::now_us();
+                self.seq_since_out = 0;
             }
         }
         self.arm_out();
         self.send_bulk();
+        self.mirror();
+
+        if self.configured {
+            let now = timer::now_us();
+            if self.seq_since_out >= OUT_WEDGE_ERRORS
+                && now.saturating_sub(self.last_out_us) > OUT_WEDGE_US
+            {
+                return self.reconnect(1);
+            }
+            if self.in_busy && self.dtr && now.saturating_sub(self.in_busy_since_us) > IN_WEDGE_US {
+                self.reconnect(2);
+            }
+        }
     }
 
     fn setup(&mut self) {
@@ -314,6 +463,10 @@ impl Usb {
         read_buf(0, &mut p);
         let (rt, req) = (p[0], p[1]);
         let value = u16::from_le_bytes([p[2], p[3]]);
+        diag::log(
+            diag::E_SETUP,
+            (rt as u32) << 16 | (req as u32) << 8 | (value & 0xff) as u32,
+        );
         let length = u16::from_le_bytes([p[6], p[7]]) as usize;
         self.ep0_pid = true;
         self.ctl = &[];
@@ -344,6 +497,8 @@ impl Usb {
             }
             (0x00, 9) => {
                 self.configured = value != 0;
+                self.last_out_us = timer::now_us();
+                self.seq_since_out = 0;
                 self.out_pid = false;
                 self.in_pid = false;
                 self.out_armed = false;

@@ -18,7 +18,9 @@ EXTERN(VECTORS);
 EXTERN(IMAGE_DEF);
 
 /* Full descending stack from the top of the striped SRAM, 32 KB of it; the
- * heap is everything between .bss and the stack. */
+ * heap is everything between .bss and the stack. `reset` sets MSPLIM to
+ * __heap_end, so a stack that outgrows its 32 KB faults instead of writing
+ * over the heap. */
 __stack_top = ORIGIN(RAM) + LENGTH(RAM);
 __heap_end = __stack_top - 32K;
 
@@ -48,6 +50,15 @@ SECTIONS
         *(.rodata .rodata.*);
         . = ALIGN(4);
     } > FLASH
+
+    /* The diagnostic record (src/diag.rs): first in RAM so its address does
+     * not move between builds, and never cleared, so it outlives a watchdog
+     * reset and the next boot can report what the last one died of. */
+    .uninit (NOLOAD) : ALIGN(8)
+    {
+        KEEP(*(.uninit .uninit.*));
+        . = ALIGN(8);
+    } > RAM
 
     .data : ALIGN(4)
     {

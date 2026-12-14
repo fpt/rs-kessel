@@ -183,9 +183,15 @@ pub mod timer {
         }
     }
 
+    /// A bounded wait, so it feeds the watchdog: `reset 5000` is a
+    /// legitimate five seconds of nothing else.
     pub fn delay_us(us: u64) {
         let end = now_us() + us;
-        while now_us() < end {}
+        crate::diag::io(crate::diag::IO_DELAY);
+        while now_us() < end {
+            crate::diag::feed();
+        }
+        crate::diag::io(crate::diag::IO_NONE);
     }
 
     pub fn delay_ms(ms: u64) {
