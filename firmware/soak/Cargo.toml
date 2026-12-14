@@ -1,0 +1,25 @@
+[package]
+name = "kessel-firmware-soak"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The firmware's heap, on the PC: a Kessel3D game run through kessel-vm and kessel-xa the way the RP2350 firmware runs it, on the firmware's own allocator over an arena the board's size."
+publish = false
+
+# Its own workspace, like firmware/: in crates/ the VM would be built with
+# the PC's features (the software rasterizer among them), and the heap this
+# measures would be a different heap.
+[workspace]
+
+# The machine as the board builds it: no std, no rasterizer.
+[dependencies]
+kessel-vm = { path = "../../crates/vm", default-features = false }
+kessel-xa = { path = "../../crates/xa" }
+
+# The same VM with std, to compile the game, as firmware/build.rs does.
+[build-dependencies]
+kessel-vm = { path = "../../crates/vm" }
+
+# Thousands of frames: unoptimized, the VM makes this minutes long.
+[profile.test]
+opt-level = 3

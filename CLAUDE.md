@@ -969,6 +969,18 @@ kessel/
   `kessel-3d` is built at `opt-level = 3` even in dev: unoptimized, the
   rasterizer is most of a debug frame and the corpus runs hundreds of them.
 
+- `firmware/soak` (`make firmware-soak`) is the board's heap on the PC:
+  demo3d run the way `firmware/src/app.rs` runs it, on the firmware's own
+  allocator (`heap.rs`) over an arena of the board's heap size, with the
+  bench's run/stop/probe pattern between runs. It fails if a frame cannot
+  allocate, if the heap still grows in the second half, or if less than
+  32 KB is left at the peak. It exists because the board ran out of memory
+  an hour into play with 60 KB free — per-frame buffers growing by doubling
+  had broken the heap into gaps — and the PC, with gigabytes, never would.
+  Its own workspace (like `firmware/`), since in `crates/` the VM would get
+  the PC's features and a different heap; `.cargo/config.toml` there sets
+  `host-tuple` to undo the firmware's RP2350 target. The PC's wider pointers
+  make it the stricter host. `XA_RESERVE` and friends mirror `app.rs`.
 - `crates/audio/tests/docs.rs` guards the other direction from the corpus: every
   field name shown in an `instrument`/`sfx`/`fx` block in `docs/VM_AUDIO.md` or
   `docs/SYNTH.md` must be one `set_instrument_field` and friends accept. The

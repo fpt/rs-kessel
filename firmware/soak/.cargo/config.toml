@@ -1,0 +1,4 @@
+# The soak test runs on the PC: undo firmware/.cargo/config.toml's RP2350
+# target, which would otherwise apply to everything below firmware/.
+[build]
+target = "host-tuple"
