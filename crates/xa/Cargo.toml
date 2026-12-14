@@ -1,6 +1,6 @@
 [package]
 name = "kessel-xa"
-description = "Kessel's xa-pico-gpu backend, first stage: tang's frame words translated into xa's, the HSTX packet, and the registers. no_std, dependency-free."
+description = "Kessel's xa-pico-gpu backend, first stage: tang's frame words translated into xa's with q from the engine's w, the HSTX packet, and the registers. no_std."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,9 @@ authors.workspace = true
 
 # Dependency-free and no_std, like kessel-3d: the RP2350 firmware links it.
 [dependencies]
+# The Accelerator trait it implements, and the tang encoder it translates.
+kessel-3d = { path = "../3d" }
 
 [dev-dependencies]
-kessel-3d = { path = "../3d" }
+# examples/xa_shot: a game run the way the firmware runs it.
+kessel-vm = { path = "../vm" }

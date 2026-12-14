@@ -699,12 +699,17 @@ Load-bearing:
 
 ### `crates/xa` — `kessel-xa`
 
-xa-pico-gpu's backend, stage 0 (`docs/accelerator_design.md` §11.6): **tang's
-frame words translated into xa's**, the HSTX packet (`hstx_pack` of the C
-bridge, word for word) and the register map. `no_std`, dependency-free. Its
-input changes when the `Accelerator` trait lands; its output is the encoder's.
-It is checked against xa's own model — `tools/xa_render.py` draws a translated
-frame with `../xa-pico-gpu/tools/model/gpu_model.py` — not yet by a parity CRC.
+xa-pico-gpu's backend, first stage (`docs/accelerator_design.md` §11.6):
+`Xa`, an `Accelerator` that wraps `Tang` and **translates tang's frame words
+into xa's**, plus the HSTX packet (`hstx_pack` of the C bridge, word for word)
+and the register map. `no_std`; it depends on `kessel-3d` for the trait. The
+firmware installs `Xa` in the scene (`Scene3d::set_backend`) after each load,
+so `run_frame` produces xa's words; `kessel-vm` never learns xa exists. The
+translation alone (`translate`) still serves `kessel shot --words` dumps. It is
+checked against xa's own model — `tools/xa_render.py` draws a frame from
+`examples/xa_shot` or `translate_words` with
+`../xa-pico-gpu/tools/model/gpu_model.py` — and on the board by xa's `g22`
+scenario, model = Verilator = board `FRAME_CRC`.
 
 It draws on xa's 320×240 QVGA surface (`Mode::Qvga`, `REG_WRITE` 28 at the
 start of every frame) where the board's `CAPS` has it, and on 640×480 at 2×
@@ -714,14 +719,16 @@ per console pixel, and there xa's model draws a frame pixel-identical to
 reset between frames cannot leave the game drawing at the wrong scale; a
 board without the bit never gets it, since there the write is an error.
 
-Textured faces with Z are drawn perspective-correct (`set_perspective`, on
-in the firmware; `persp off` turns it off). tang's words carry no w, but z is
-the console's depth, defined as linear in 1/w (`gte`: `65535 − near·65536/w`),
-so `65535 − z` is 1/w up to a constant, and q is normalised per triangle by
-`gpu_model.py`'s own rule (half to even, as Python rounds). With perspective
-the board's picture is deliberately not `kessel shot`'s, which is affine;
-its check is xa's model. `Vertex.w` in the trait replaces the source of q,
-not the words.
+Textured faces are drawn perspective-correct (`set_perspective`, on in the
+firmware; `persp off` turns it off). `Xa` takes each triangle's q from the
+engine's `Vertex.w` as it passes (`q_from_w`) and hands the list to the
+translation, which pairs them with tang's `TRI`s in order. q is normalised per
+triangle by `gpu_model.py`'s own rule (half to even, as Python rounds). Over a
+word dump there is no w, and `translate` recovers q from z instead: z is the
+console's depth, defined as linear in 1/w (`gte`: `65535 − near·65536/w`),
+so `65535 − z` is 1/w up to a constant — close, but coarse far away. With
+perspective the board's picture is deliberately not `kessel shot`'s, which is
+affine; its check is xa's model.
 
 The engine's guard band is one screen beyond each edge (x −320..639, y
 −240..479 logical), which at 2× is exactly xa's and at 1× well inside it. A

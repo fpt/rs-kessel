@@ -8,7 +8,8 @@
 //! record why it died.
 //!
 //! So this runs demo3d the way `firmware/src/app.rs` does — the VM built as
-//! the board builds it, a `Translator` reserved at load, the bench's
+//! the board builds it, its scene's backend swapped for a reserved `Xa` at
+//! load, the bench's
 //! run/stop/probe pattern in between — on **the firmware's own allocator**
 //! (`firmware/src/heap.rs`, first fit) over an arena of the board's heap
 //! size, and checks that it neither runs out nor keeps growing.
@@ -25,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use kessel_vm::device::VideoMode;
 use kessel_vm::vm::{cap, Vm};
+use kessel_xa::Xa;
 
 /// The board's heap, as `game` reports it (`heap.size`).
 const HEAP_SIZE: usize = 448_584;
@@ -83,10 +85,14 @@ fn demo3d_runs_without_breaking_up_the_heap() {
     let mut vm = Box::new(Vm::new());
     vm.load_rom(kessel_firmware_soak::DEMO3D, VideoMode::Kessel3D);
     assert!(vm.fault.is_none(), "init faulted: {:?}", vm.fault);
-    let mut xa: Vec<u32> = Vec::with_capacity(XA_RESERVE);
+    // App::install_xa: the load's tang backend goes first, then the
+    // reserved one takes its place.
+    let scene = vm.devices.scene3d_mut().expect("a Kessel3D screen");
+    scene.set_backend(Box::new(Xa::new()));
+    scene.set_backend(Box::new(Xa::with_capacity(PRIMS_RESERVE, XA_RESERVE)));
     let mut pkt: Vec<u32> = Vec::with_capacity(PACKET + kessel_xa::hstx::OVERHEAD);
-    let mut tr = kessel_xa::Translator::with_capacity(PRIMS_RESERVE, XA_RESERVE);
-    // The board's default surface, on a board whose CAPS has it.
+    // App::apply: the board's defaults, on a board whose CAPS has QVGA.
+    let tr = scene.backend_mut::<Xa>().unwrap().translator_mut();
     tr.set_mode(Some(kessel_xa::Mode::Qvga));
     tr.set_perspective(true);
 
@@ -100,9 +106,9 @@ fn demo3d_runs_without_breaking_up_the_heap() {
             vm.run_frame(0u8, cap());
             assert!(vm.fault.is_none(), "run {run}: {:?}", vm.fault);
             let scene = vm.devices.scene3d().expect("a Kessel3D screen");
-            xa.clear();
-            let st = tr.translate(scene.words(), &mut xa);
-            max_words = max_words.max(st.words as usize);
+            let xa = scene.backend::<Xa>().expect("xa's backend");
+            assert_eq!(xa.stats().words as usize, scene.words().len());
+            max_words = max_words.max(scene.words().len());
             pkt.resize(PACKET + kessel_xa::hstx::OVERHEAD, 0);
         }
         // Between runs the bench probes over SPI: hex lines of up to 4 KB,

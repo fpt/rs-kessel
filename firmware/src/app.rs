@@ -6,8 +6,10 @@
 //! A frame is:
 //!
 //! 1. `run_frame` with the buttons `input` set — the VM and Kessel3D's
-//!    engine, exactly as on the PC, minus the software rasterizer;
-//! 2. [`kessel_xa::translate`] of the frame's tang words;
+//!    engine, exactly as on the PC, minus the software rasterizer. The
+//!    scene's backend is [`kessel_xa::Xa`], installed here in place of
+//!    tang's, so the frame comes out in xa's words, its textured faces
+//!    perspective-correct from the engine's own w;
 //! 3. packets of at most [`PACKET`] words, each sent once `GPU_FREE` (read
 //!    over SPI) has room for it, so the GPU's FIFO never overflows.
 //!
@@ -22,7 +24,7 @@ use alloc::vec::Vec;
 
 use kessel_vm::device::VideoMode;
 use kessel_vm::vm::{RunOutcome, Vm};
-use kessel_xa::{hstx, regs};
+use kessel_xa::{hstx, regs, Xa};
 
 use crate::diag;
 use crate::link;
@@ -32,8 +34,9 @@ use crate::rp::{edges, timer};
 /// the GPU drains the other.
 const PACKET: usize = 1024;
 
-/// The translated frame's buffer, and the translator's own, reserved once at
-/// load: about twice what a demo3d frame takes (4.6k words, 330 triangles).
+/// The backend's buffers (tang's words, xa's, the translator's), reserved
+/// once when the game starts: about twice what a demo3d frame takes (4.6k
+/// words, 330 triangles).
 /// Grown a frame at a time instead, a doubling came due after an hour of
 /// play, when the heap no longer had a gap that size, and the board
 /// panicked out of memory with 60 KB free.
@@ -77,9 +80,7 @@ pub struct App {
     pub fps: u32,
     fps_count: u32,
     fps_since: u64,
-    xa: Vec<u32>,
     pkt: Vec<u32>,
-    tr: kessel_xa::Translator,
     /// The board's `CAPS`, read when the game starts.
     pub caps: u8,
     /// The surface to draw on when the board has a choice: QVGA unless
@@ -123,9 +124,7 @@ impl App {
             fps: 0,
             fps_count: 0,
             fps_since: 0,
-            xa: Vec::new(),
             pkt: Vec::new(),
-            tr: kessel_xa::Translator::new(),
             caps: 0,
             want: kessel_xa::Mode::Qvga,
             persp: true,
@@ -136,18 +135,53 @@ impl App {
     /// `CAPS` offers it, VGA otherwise. Takes effect from the next frame.
     pub fn set_surface(&mut self, want: kessel_xa::Mode) {
         self.want = want;
-        let has = self.caps & regs::CAPS_QVGA != 0;
-        self.tr.set_mode(has.then_some(want));
+        self.apply();
     }
 
     /// Perspective-correct textures from the next frame.
     pub fn set_persp(&mut self, on: bool) {
         self.persp = on;
-        self.tr.set_perspective(on);
+        self.apply();
     }
 
+    /// The surface frames are drawn on: what `CAPS` allowed of `want`.
     pub fn surface(&self) -> kessel_xa::Mode {
-        self.tr.mode()
+        let has = self.caps & regs::CAPS_QVGA != 0;
+        if has {
+            self.want
+        } else {
+            kessel_xa::Mode::Vga
+        }
+    }
+
+    /// The scene's xa backend, once `start` has installed it.
+    fn xa(&mut self) -> Option<&mut Xa> {
+        self.vm.as_mut()?.devices.scene3d_mut()?.backend_mut::<Xa>()
+    }
+
+    /// Hands the settings to the backend.
+    fn apply(&mut self) {
+        let has = self.caps & regs::CAPS_QVGA != 0;
+        let (want, persp) = (self.want, self.persp);
+        if let Some(xa) = self.xa() {
+            let tr = xa.translator_mut();
+            tr.set_mode(has.then_some(want));
+            tr.set_perspective(persp);
+        }
+    }
+
+    /// Puts a reserved [`Xa`] in the scene, if it does not hold one. The old
+    /// backend (tang's, from the load, or the empty one `heap_frees` left)
+    /// goes first, so the new buffers can take its place in the heap.
+    fn install_xa(&mut self) {
+        let Some(scene) = self.vm.as_mut().and_then(|vm| vm.devices.scene3d_mut()) else {
+            return;
+        };
+        if scene.backend::<Xa>().is_some_and(|xa| xa.reserved()) {
+            return;
+        }
+        scene.set_backend(Box::new(Xa::new()));
+        scene.set_backend(Box::new(Xa::with_capacity(PRIMS_RESERVE, XA_RESERVE)));
     }
 
     pub fn loaded(&self) -> bool {
@@ -173,8 +207,7 @@ impl App {
         }
         self.vm = Some(vm);
         // Before the first frame breaks the heap up: see XA_RESERVE.
-        self.xa = Vec::with_capacity(XA_RESERVE);
-        self.tr = kessel_xa::Translator::with_capacity(PRIMS_RESERVE, XA_RESERVE);
+        self.install_xa();
         self.pkt = Vec::with_capacity(PACKET + hstx::OVERHEAD);
         self.name = name.to_string();
         self.frame = 0;
@@ -196,10 +229,13 @@ impl App {
         }
     }
 
+    /// Gives back the game's frame buffers, for a bridge command that needs
+    /// the heap; `start` reserves them again.
     pub fn heap_frees(&mut self) {
-        self.xa = Vec::new();
         self.pkt = Vec::new();
-        self.tr = kessel_xa::Translator::new();
+        if let Some(scene) = self.vm.as_mut().and_then(|vm| vm.devices.scene3d_mut()) {
+            scene.set_backend(Box::new(Xa::new()));
+        }
     }
 
     fn stop(&mut self, why: String) {
@@ -252,8 +288,11 @@ impl App {
         // Read every start: the bitstream may have changed while stopped,
         // and `load` gave the translator a fresh mode.
         self.caps = caps[0];
-        self.set_surface(self.want);
-        self.set_persp(self.persp);
+        self.install_xa();
+        if self.pkt.capacity() == 0 {
+            self.pkt = Vec::with_capacity(PACKET + hstx::OVERHEAD);
+        }
+        self.apply();
         if *hstx_hz == 0 {
             *hstx_hz = link::hstx_on(false, HSTX_DIV);
             self.owns_hstx = true;
@@ -276,15 +315,14 @@ impl App {
             self.stop(alloc::format!("frame {} faulted: {f}", self.frame));
             return;
         }
-        let Some(scene) = vm.devices.scene3d() else {
-            self.stop("not a Kessel3D screen".to_string());
+        // The engine and the backend ran inside run_frame: the words are
+        // xa's already.
+        let Some(xa) = vm.devices.scene3d().and_then(|s| s.backend::<Xa>()) else {
+            self.stop("not a Kessel3D screen with xa's backend".to_string());
             return;
         };
+        let (xa_stats, tang_words) = (xa.stats(), xa.tang_words().len() as u32);
         let t1 = timer::now_us();
-        self.xa.clear();
-        diag::stage(diag::S_XLATE);
-        let xa_stats = self.tr.translate(scene.words(), &mut self.xa);
-        let tang_words = scene.words().len() as u32;
         diag::stage(diag::S_SEND);
         let (packets, waits) = match self.send() {
             Ok(s) => s,
@@ -316,9 +354,12 @@ impl App {
         let mut waits = 0;
         let mut packets = 0;
         self.pkt.resize(PACKET + hstx::OVERHEAD, 0);
+        let Some(scene) = self.vm.as_ref().and_then(|vm| vm.devices.scene3d()) else {
+            return Ok((0, 0));
+        };
         link::spi_pins_on();
         let mut result = Ok(());
-        for chunk in self.xa.chunks(PACKET) {
+        for chunk in scene.words().chunks(PACKET) {
             let (free, ok) = link::wait_free(
                 regs::GPU_FREE,
                 chunk.len() as u32 + link::HSTX_GUARD,

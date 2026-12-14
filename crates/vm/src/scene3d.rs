@@ -24,8 +24,9 @@
 //! the hardware's rule before it is this one's. Only the 2D *lighting* ops do
 //! nothing here; the 3D GPU has no light layer, and a 3D scene lights itself.
 //!
-//! The engine hands the frame to an accelerator backend ([`kessel_3d::Tang`]
-//! today), which writes the words above; the overlay goes to it as `fill`s.
+//! The engine hands the frame to an accelerator backend — [`kessel_3d::Tang`]
+//! unless a host installs another ([`Scene3d::set_backend`]) — which writes
+//! the words above; the overlay goes to it as `fill`s.
 //!
 //! The picture comes from [`kessel_3d::SoftGpu`] running the words — never from
 //! the engine's own idea of what it drew. The words in [`Scene3d::words`] are
@@ -34,9 +35,37 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
+use core::any::Any;
 #[cfg(feature = "raster")]
 use kessel_3d::SoftGpu;
 use kessel_3d::{Accelerator, Gte, Tang};
+
+/// An [`Accelerator`] a scene can hold: cloned with it (a snapshot), sent
+/// with it (the console sits behind a mutex the MCP server shares), and
+/// reachable again as its own type by the host that installed it.
+pub trait Backend: Accelerator + Any + Send {
+    fn clone_box(&self) -> Box<dyn Backend>;
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+impl<T: Accelerator + Clone + Send + 'static> Backend for T {
+    fn clone_box(&self) -> Box<dyn Backend> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl Clone for Box<dyn Backend> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}
 
 /// What a 3D frame cost, reported in the observation record.
 ///
@@ -62,7 +91,7 @@ pub struct Stats3d {
 #[derive(Clone)]
 pub struct Scene3d {
     gte: Gte,
-    backend: Tang,
+    backend: Box<dyn Backend>,
     #[cfg(feature = "raster")]
     gpu: SoftGpu,
     /// Which overlay pixels the 2D API drew this frame: one bit a pixel.
@@ -80,7 +109,7 @@ impl Scene3d {
     pub fn new(pixels: usize) -> Self {
         Scene3d {
             gte: Gte::new(),
-            backend: Tang::new(),
+            backend: Box::new(Tang::new()),
             #[cfg(feature = "raster")]
             gpu: SoftGpu::new(),
             drawn: vec![0; pixels.div_ceil(32)],
@@ -172,7 +201,7 @@ impl Scene3d {
             out
         };
         self.gte
-            .submit(&mut self.backend, &tile, palette, self.clear);
+            .submit(&mut *self.backend, &tile, palette, self.clear);
         // The overlay, a run of one colour at a time. A HUD is a few hundred
         // of these; the HSTX link carries over 600 KiB a frame.
         for (y, row) in overlay.chunks_exact(width).enumerate() {
@@ -193,8 +222,12 @@ impl Scene3d {
             }
         }
         let frame = self.backend.end();
+        // The software model is tang's: it draws tang's words and no other
+        // backend's (another's picture is its own board's).
         #[cfg(feature = "raster")]
-        self.gpu.run(self.backend.words());
+        if self.backend.as_any().is::<Tang>() {
+            self.gpu.run(self.backend.words());
+        }
         let g = self.gte.stats();
         // Without the rasterizer, the GPU's own drops are the board's to
         // report (its GPU_STATUS error bit); the engine's are still counted.
@@ -237,6 +270,24 @@ impl Scene3d {
     /// Forget which textures the GPU holds, so the next frame uploads them
     /// all. For a host whose real GPU lost its memory; the software one never
     /// does.
+    /// Send the frames to `backend` from the next one on, in place of
+    /// [`Tang`]. For a host driving another GPU: the firmware installs
+    /// `kessel-xa`'s. Loading a ROM makes a new scene, with `Tang` again, so
+    /// a host installs its backend after each load. With `raster`, the
+    /// software model draws only tang's words, so the picture stops.
+    pub fn set_backend(&mut self, backend: Box<dyn Backend>) {
+        self.backend = backend;
+    }
+
+    /// The installed backend, as the type its host knows it by.
+    pub fn backend_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.backend.as_any_mut().downcast_mut()
+    }
+
+    pub fn backend<T: 'static>(&self) -> Option<&T> {
+        self.backend.as_any().downcast_ref()
+    }
+
     pub fn invalidate_textures(&mut self) {
         self.backend.invalidate();
     }
