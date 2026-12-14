@@ -151,7 +151,9 @@ impl Scene3d {
     }
 
     fn is_drawn(&self, at: usize) -> bool {
-        self.drawn.get(at / 32).is_some_and(|w| w >> (at % 32) & 1 != 0)
+        self.drawn
+            .get(at / 32)
+            .is_some_and(|w| w >> (at % 32) & 1 != 0)
     }
 
     /// Forget the overlay: nothing the 2D API drew is laid over the scene.

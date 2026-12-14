@@ -303,7 +303,11 @@ impl Usb {
         diag::usb(diag::U_LAST_IN_MS, ms(self.last_in_us));
         diag::usb(
             diag::U_IN_BUSY_MS,
-            if self.in_busy { ms(self.in_busy_since_us) } else { 0 },
+            if self.in_busy {
+                ms(self.in_busy_since_us)
+            } else {
+                0
+            },
         );
     }
 
@@ -384,7 +388,10 @@ impl Usb {
                 diag::count(diag::C_USB_ERROR);
             }
             // The error bits, and the EP2 OUT buffer control they met.
-            diag::log(diag::E_SIE_ERROR, err >> 24 | (rd(DPRAM + 0x94) & 0xffff) << 8);
+            diag::log(
+                diag::E_SIE_ERROR,
+                err >> 24 | (rd(DPRAM + 0x94) & 0xffff) << 8,
+            );
         }
         if st & SIE_BUS_RESET != 0 {
             diag::count(diag::C_BUS_RESET);
@@ -445,8 +452,7 @@ impl Usb {
             {
                 return self.reconnect(1);
             }
-            if self.in_busy && self.dtr && now.saturating_sub(self.in_busy_since_us) > IN_WEDGE_US
-            {
+            if self.in_busy && self.dtr && now.saturating_sub(self.in_busy_since_us) > IN_WEDGE_US {
                 self.reconnect(2);
             }
         }

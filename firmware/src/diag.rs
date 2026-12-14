@@ -563,7 +563,9 @@ fn reason_name() -> &'static str {
 fn text(b: &[u8]) -> &str {
     let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     let s = &b[..n];
-    if s.iter().all(|&c| (0x20..0x7f).contains(&c) && c != b'"' && c != b'\\') {
+    if s.iter()
+        .all(|&c| (0x20..0x7f).contains(&c) && c != b'"' && c != b'\\')
+    {
         core::str::from_utf8(s).unwrap_or("")
     } else {
         "?"

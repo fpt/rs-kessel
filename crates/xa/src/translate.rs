@@ -310,12 +310,7 @@ fn translate_with(
 /// One tang `TRI` in xa's words: coordinates doubled, colour gains an alpha,
 /// Z gains a (zero) q. Returns the tiles it covers, or `None` (and writes a
 /// partial primitive the caller truncates) when a vertex is past the band.
-fn tri(
-    words: &[u32],
-    flags: u32,
-    per: usize,
-    out: &mut Vec<u32>,
-) -> Option<Option<Tiles>> {
+fn tri(words: &[u32], flags: u32, per: usize, out: &mut Vec<u32>) -> Option<Option<Tiles>> {
     out.push(words[0]);
     let (mut lx, mut ly, mut hx, mut hy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for v in 0..3 {
