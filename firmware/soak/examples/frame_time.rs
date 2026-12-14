@@ -38,13 +38,14 @@ fn main() {
     const SKIP: u32 = 60;
     let names = ["logo", "tunnel", "room", "city"];
     println!(
-        "{:<7} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}   µs a frame, mean",
-        "scene", "tris", "draws", "total", "vm", "draw3d", "submit", "overlay", "end"
+        "{:<7} {:>5} {:>5} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}   µs a frame, mean",
+        "scene", "tris", "draws", "ops", "total", "vm", "draw3d", "submit", "overlay", "end"
     );
     for name in names {
-        // tris, draws, total, vm, draw3d, submit, overlay, end
-        let mut sum = [0u64; 8];
+        // tris, draws, total, vm, draw3d, submit, overlay, end, VM instructions
+        let mut sum = [0u64; 9];
         for f in 0..SCENE {
+            let ops0 = vm.cycle;
             let t0 = clock();
             vm.run_frame(0u8, cap());
             let total = clock().wrapping_sub(t0);
@@ -65,6 +66,7 @@ fn main() {
                 t.submit,
                 t.overlay,
                 t.end,
+                (vm.cycle - ops0) as u32,
             ];
             for (acc, v) in sum.iter_mut().zip(row) {
                 *acc += v as u64;
@@ -73,10 +75,11 @@ fn main() {
         let n = (SCENE - SKIP) as u64;
         let us = |ns: u64| ns as f64 / n as f64 / 1000.0;
         println!(
-            "{:<7} {:>5} {:>5} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1}",
+            "{:<7} {:>5} {:>5} {:>6} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1}",
             name,
             sum[0] / n,
             sum[1] / n,
+            sum[8] / n,
             us(sum[2]),
             us(sum[3]),
             us(sum[4]),
