@@ -187,11 +187,18 @@ texture the frame samples.
 
 ### On xa-pico-gpu
 
-The board this runs on is xa-pico-gpu (Colorlight i9+ or iCESugar-Pro, 640×480)
-with a Pico 2 as the host. The Pico runs `firmware/`: the VM itself, with
-Kessel3D's engine and without the software rasterizer, and `kessel-xa`
-translating each frame's words into xa's — coordinates doubled, the overlay as
-`RECT`s inside the scene. It runs `demo3d.lua` from power-on.
+The board this runs on is xa-pico-gpu (Colorlight i9+ or iCESugar-Pro, 640×480
+on HDMI) with a Pico 2 as the host. The Pico runs `firmware/`: the VM itself,
+with Kessel3D's engine and without the software rasterizer, and `kessel-xa`
+translating each frame's words into xa's, with the overlay as `RECT`s inside
+the scene. It runs `demo3d.lua` from power-on.
+
+xa draws on a 320×240 **QVGA** surface that the board doubles to HDMI, where
+its `CAPS` has one (every current bitstream): one device pixel per console
+pixel, a quarter of the pixels VGA's 640×480 would draw for the same picture.
+There xa's model draws demo3d and gates exactly as `kessel shot` does, pixel
+for pixel. `kessel send --cmd "surface vga"` draws at 2× on the 640×480
+surface instead; an older bitstream gets that anyway.
 
 ```text
 make firmware-flash                 # once: a Pico 2 held in BOOTSEL
@@ -206,6 +213,6 @@ without a board:
 
 ```text
 kessel shot games/gates.lua -n 90 --words gates.tang
-cargo run -p kessel-xa --example translate_words -- gates.tang gates.xa
-tools/xa_render.py gates.xa gates.ppm      # xa-pico-gpu's own model
+cargo run -p kessel-xa --example translate_words -- --qvga gates.tang gates.xa
+tools/xa_render.py gates.xa gates.ppm      # xa-pico-gpu's own model, 320×240
 ```

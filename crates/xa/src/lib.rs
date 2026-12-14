@@ -17,7 +17,7 @@
 //! and counted rather than drawn wrong ([`Stats::guard_dropped`]).
 //!
 //! - [`translate`]: tang frame words → xa frame words; a [`Translator`]
-//!   keeps its buffers from one frame to the next.
+//!   keeps its buffers from one frame to the next, and draws in a [`Mode`].
 //! - [`hstx`]: the HSTX packet (magic, length, words, CRC-16).
 //! - [`regs`]: the register map the firmware reads over SPI.
 
@@ -31,7 +31,35 @@ mod translate;
 
 pub use translate::{translate, Stats, Translator, GUARD_X, GUARD_Y, TEX_OFFSET};
 
-/// The device screen: Kessel3D's 320×240 at twice the size, on both boards.
-pub const DEVICE_W: i32 = 640;
-pub const DEVICE_H: i32 = 480;
-pub const SCALE: i32 = 2;
+/// The surface xa draws on (specification §1, "画面のモード"). Kessel3D's
+/// screen is 320×240 either way; what differs is how many device pixels a
+/// console pixel is. The HDMI picture is 640×480 in both: QVGA's surface is
+/// doubled on the way out, which is what makes it four times less to draw
+/// for the same picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// 640×480: every console pixel drawn as 2×2. Every board, and the only
+    /// surface before `CAPS` had [`regs::CAPS_QVGA`].
+    #[default]
+    Vga,
+    /// 320×240: one device pixel per console pixel.
+    Qvga,
+}
+
+impl Mode {
+    /// Device pixels per console pixel, each way.
+    pub const fn scale(self) -> i32 {
+        match self {
+            Mode::Vga => 2,
+            Mode::Qvga => 1,
+        }
+    }
+
+    /// The surface, `(width, height)` in device pixels.
+    pub const fn size(self) -> (i32, i32) {
+        match self {
+            Mode::Vga => (640, 480),
+            Mode::Qvga => (320, 240),
+        }
+    }
+}

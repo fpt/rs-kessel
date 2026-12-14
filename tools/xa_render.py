@@ -5,7 +5,9 @@
 
 FRAME.words is little-endian u32s (kessel-xa's translate_words example). The
 model is ../xa-pico-gpu/tools/model/gpu_model.py, the one its RTL is checked
-against, so this is what the board would show. Prints the model's FRAME_CRC.
+against, so this is what the board would show. The PPM is the surface on
+display: 640x480, or 320x240 for words that select QVGA (translate_words
+--qvga), before the board doubles it to HDMI. Prints the model's FRAME_CRC.
 """
 import os
 import struct
@@ -22,7 +24,7 @@ words = list(struct.unpack(f"<{len(data) // 4}I", data))
 m = gpu_model.Model()
 m.run(words)
 pix = m.displayed565()
-w, h = gpu_model.SRC_W, gpu_model.SRC_H
+w, h = gpu_model.screen_size(m.fb_qvga)
 rgb = bytearray()
 for p in pix:
     r, g, b = p >> 11, (p >> 5) & 63, p & 31

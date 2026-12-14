@@ -2,7 +2,7 @@
 //! each case is a frame the engine could have produced.
 
 use kessel_3d::cmd::{self, TexState, TriVertex};
-use kessel_xa::{translate, TEX_OFFSET};
+use kessel_xa::{translate, Mode, Translator, TEX_OFFSET};
 
 fn v(x: i16, y: i16) -> TriVertex {
     TriVertex {
@@ -182,4 +182,81 @@ fn a_crowded_tile_splits_the_scene() {
     let mut x = vec![];
     let st = translate(&t, &mut x);
     assert_eq!((st.rects, st.scenes), (1100, 2));
+}
+
+fn translate_in(mode: Option<Mode>, t: &[u32]) -> (Vec<u32>, kessel_xa::Stats) {
+    let mut tr = Translator::new();
+    tr.set_mode(mode);
+    let mut x = vec![];
+    let st = tr.translate(t, &mut x);
+    (x, st)
+}
+
+#[test]
+fn qvga_writes_its_mode_first_and_draws_at_one_to_one() {
+    let mut t = frame(|t| {
+        cmd::tri(t, cmd::FLAG_Z, 0xF800, &[v(5, 5), v(319, 5), v(5, 239)]);
+    });
+    cmd::fill_rect(&mut t, 3, 4, 5, 1, 0x07E0);
+    cmd::swap(&mut t);
+
+    let (x, st) = translate_in(Some(Mode::Qvga), &t);
+    assert_eq!((st.tris, st.rects, st.scenes), (1, 1, 1));
+    assert_eq!(st.words as usize, x.len());
+    // REG_WRITE 28 = 1, before anything else: outside the scene.
+    assert_eq!(x[0], 0x09 << 24 | 28 << 16 | 1);
+    assert_eq!(ops(&x), [0x09, 0x25, 0x20, 0x24, 0x26, 0x03]);
+    // TRI: tang's 12.4 coordinates, unscaled.
+    let tri = &x[2..2 + 7];
+    assert_eq!(tri[1], (5 * 16) << 16 | 5 * 16);
+    assert_eq!(tri[3], (5 * 16) << 16 | 319 * 16);
+    assert_eq!(tri[5], (239 * 16) << 16 | 5 * 16);
+    // RECT: integer corners, inclusive, unscaled.
+    let r = x.iter().position(|w| w >> 24 == 0x24).unwrap();
+    assert_eq!(
+        &x[r..r + 3],
+        &[0x24 << 24 | 0x07E0, 4 << 16 | 3, 4 << 16 | 7]
+    );
+}
+
+#[test]
+fn vga_is_unchanged_and_writes_its_mode_only_when_asked() {
+    let mut t = frame(|t| {
+        cmd::tri(t, cmd::FLAG_Z, 0xF800, &[v(5, 5), v(20, 5), v(5, 20)]);
+    });
+    cmd::swap(&mut t);
+    let mut plain = vec![];
+    translate(&t, &mut plain);
+    // No mode: the words every board has drawn, no REG_WRITE.
+    assert_eq!(translate_in(None, &t).0, plain);
+    // Vga on a board with the register: MODE = 0, then the same words.
+    let (x, _) = translate_in(Some(Mode::Vga), &t);
+    assert_eq!(x[0], 0x09 << 24 | 28 << 16);
+    assert_eq!(&x[1..], &plain[..]);
+}
+
+#[test]
+fn qvgas_guard_band_keeps_what_vgas_drops() {
+    // −400 logical is −800 device px at 2× (past −640) but −400 at 1×.
+    let t = frame(|t| {
+        cmd::tri(t, 0, 0xFFFF, &[v(-400, 0), v(10, 0), v(0, 10)]);
+    });
+    assert_eq!(translate_in(None, &t).1.guard_dropped, 1);
+    let st = translate_in(Some(Mode::Qvga), &t).1;
+    assert_eq!((st.tris, st.guard_dropped), (1, 0));
+}
+
+#[test]
+fn qvgas_tiles_are_its_own_ten_by_eight() {
+    // Two rects, 550 of each: both in QVGA tile (9, 7), so 1,100 there and
+    // the scene splits; at 2× they are in VGA tiles (18, 14) and (19, 14),
+    // 550 each, under the limit.
+    let mut t = frame(|_| {});
+    for _ in 0..550 {
+        cmd::fill_rect(&mut t, 290, 228, 2, 2, 0xFFFF);
+        cmd::fill_rect(&mut t, 310, 228, 2, 2, 0xFFFF);
+    }
+    cmd::swap(&mut t);
+    assert_eq!(translate_in(Some(Mode::Qvga), &t).1.scenes, 2);
+    assert_eq!(translate_in(None, &t).1.scenes, 1);
 }
