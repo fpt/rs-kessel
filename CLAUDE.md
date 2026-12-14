@@ -709,6 +709,15 @@ per console pixel, and there xa's model draws a frame pixel-identical to
 reset between frames cannot leave the game drawing at the wrong scale; a
 board without the bit never gets it, since there the write is an error.
 
+Textured faces with Z are drawn perspective-correct (`set_perspective`, on
+in the firmware; `persp off` turns it off). tang's words carry no w, but z is
+the console's depth, defined as linear in 1/w (`gte`: `65535 − near·65536/w`),
+so `65535 − z` is 1/w up to a constant, and q is normalised per triangle by
+`gpu_model.py`'s own rule (half to even, as Python rounds). With perspective
+the board's picture is deliberately not `kessel shot`'s, which is affine;
+its check is xa's model. `Vertex.w` in the trait replaces the source of q,
+not the words.
+
 The engine's guard band is one screen beyond each edge (x −320..639, y
 −240..479 logical), which at 2× is exactly xa's and at 1× well inside it. A
 triangle past it would be dropped by the translation and counted

@@ -810,7 +810,11 @@ textures stay affine. Its check is xa's own model, not yet a parity CRC:
 `games/demo3d.lua` and `games/gates.lua` come out as the PC's picture at 2×.
 Since 2026-12-15 it also draws on xa's 320×240 QVGA surface (`Mode::Qvga`,
 where `CAPS` has it), at 1×, and there they come out pixel-identical to the
-PC's picture. The steps below replace its input, not its output.
+PC's picture. It also draws textured faces perspective-correct, taking
+q from z (the console's depth is linear in 1/w, so `65535 − z` is 1/w up to
+a constant): no w needed, at z's precision, which is coarse only far away.
+`Vertex.w` (step 1 below) replaces that source of q and keeps the words. The
+steps below replace its input, not its output.
 
 1. Steps 1–2 of section 8, with the guard band of 11.2.2 and `Vertex.w` in the trait
    from the start. Any `Vertex` without w would be changed twice.

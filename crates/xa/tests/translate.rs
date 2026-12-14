@@ -208,9 +208,9 @@ fn qvga_writes_its_mode_first_and_draws_at_one_to_one() {
     assert_eq!(ops(&x), [0x09, 0x25, 0x20, 0x24, 0x26, 0x03]);
     // TRI: tang's 12.4 coordinates, unscaled.
     let tri = &x[2..2 + 7];
-    assert_eq!(tri[1], (5 * 16) << 16 | 5 * 16);
-    assert_eq!(tri[3], (5 * 16) << 16 | 319 * 16);
-    assert_eq!(tri[5], (239 * 16) << 16 | 5 * 16);
+    assert_eq!(tri[1], ((5 * 16) << 16) | (5 * 16));
+    assert_eq!(tri[3], ((5 * 16) << 16) | (319 * 16));
+    assert_eq!(tri[5], ((239 * 16) << 16) | (5 * 16));
     // RECT: integer corners, inclusive, unscaled.
     let r = x.iter().position(|w| w >> 24 == 0x24).unwrap();
     assert_eq!(
@@ -259,4 +259,89 @@ fn qvgas_tiles_are_its_own_ten_by_eight() {
     cmd::swap(&mut t);
     assert_eq!(translate_in(Some(Mode::Qvga), &t).1.scenes, 2);
     assert_eq!(translate_in(None, &t).1.scenes, 1);
+}
+
+fn persp_frame(z: [u16; 3], uv: [(u16, u16); 3]) -> Vec<u32> {
+    let mut t = frame(|t| {
+        let vs: Vec<TriVertex> = (0..3)
+            .map(|k| TriVertex {
+                z: z[k],
+                u: uv[k].0,
+                v: uv[k].1,
+                ..v([0, 100, 0][k], [0, 0, 100][k])
+            })
+            .collect();
+        cmd::tri(t, cmd::FLAG_TEX | cmd::FLAG_Z, 0, &[vs[0], vs[1], vs[2]]);
+    });
+    cmd::swap(&mut t);
+    t
+}
+
+fn translate_persp(t: &[u32]) -> (Vec<u32>, kessel_xa::Stats) {
+    let mut tr = Translator::new();
+    tr.set_mode(Some(Mode::Qvga));
+    tr.set_perspective(true);
+    let mut x = vec![];
+    let st = tr.translate(t, &mut x);
+    (x, st)
+}
+
+#[test]
+fn perspective_takes_q_from_the_depth_and_scales_the_texels_by_it() {
+    // r = 65535 − z = 1000, 500, 250: 1/w halves twice. The nearest corner
+    // gets q = 65535, the others half and a quarter of it, rounded.
+    let t = persp_frame([64535, 65035, 65285], [(640, 64), (1280, 64), (640, 1280)]);
+    let (x, st) = translate_persp(&t);
+    assert_eq!((st.tris, st.persp), (1, 1));
+    let b = x.iter().position(|w| w >> 24 == 0x20).unwrap();
+    let tri = &x[b..b + 10];
+    assert_eq!(tri[0] >> 16 & 0xFF, 0x40 | 0x08 | 0x02);
+    let qz: Vec<(u32, u32)> = [2, 5, 8]
+        .iter()
+        .map(|&k| (tri[k] >> 16, tri[k] & 0xFFFF))
+        .collect();
+    // 65535/2 = 32767.5 and 65535/4 = 16383.75: half to even, then nearest.
+    assert_eq!(qz, [(65535, 64535), (32768, 65035), (16384, 65285)]);
+    // {t', s'} = ({v, u} q + 2^15) >> 16.
+    let st_ = |k: usize| (tri[k] >> 16, tri[k] & 0xFFFF);
+    assert_eq!(
+        st_(3),
+        ((64 * 65535 + 32768) >> 16, (640 * 65535 + 32768) >> 16)
+    );
+    assert_eq!(
+        st_(6),
+        ((64 * 32768 + 32768) >> 16, (1280 * 32768 + 32768) >> 16)
+    );
+    assert_eq!(
+        st_(9),
+        ((1280 * 16384 + 32768) >> 16, (640 * 16384 + 32768) >> 16)
+    );
+}
+
+#[test]
+fn perspective_leaves_a_flat_on_triangle_and_the_word_count_alone() {
+    // Equal depths: perspective would change nothing, so it stays affine and
+    // its words are the affine translation's.
+    let t = persp_frame([40000; 3], [(640, 64), (1280, 64), (640, 1280)]);
+    let (x, st) = translate_persp(&t);
+    assert_eq!(st.persp, 0);
+    assert_eq!(x, translate_in(Some(Mode::Qvga), &t).0);
+    // A corrected triangle is no longer: {q, z} replaces {0, z}.
+    let t = persp_frame([100, 200, 300], [(0, 0); 3]);
+    assert_eq!(
+        translate_persp(&t).0.len(),
+        translate_in(Some(Mode::Qvga), &t).0.len()
+    );
+}
+
+#[test]
+fn perspective_needs_a_depth_to_read() {
+    // Textured without Z: no depth, so affine.
+    let mut t = frame(|t| {
+        cmd::tri(t, cmd::FLAG_TEX, 0, &[v(0, 0), v(10, 0), v(0, 10)]);
+    });
+    cmd::swap(&mut t);
+    let (x, st) = translate_persp(&t);
+    assert_eq!(st.persp, 0);
+    assert_eq!(x, translate_in(Some(Mode::Qvga), &t).0);
 }
