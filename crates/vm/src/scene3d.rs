@@ -40,6 +40,23 @@ use core::any::Any;
 use kessel_3d::SoftGpu;
 use kessel_3d::{Accelerator, Gte, Tang};
 
+/// Where a 3D frame's time went, in the units of the clock the host gave
+/// ([`Scene3d::set_clock`]). The VM's own share is what is left of the
+/// whole frame. All zero without a clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timing {
+    /// `draw3d` calls, and their time: transform, light, fog, clip, project.
+    pub draws: u32,
+    pub draw: u32,
+    /// The engine handing the frame to the backend (sorting, textures, and
+    /// the backend's per-triangle encoding).
+    pub submit: u32,
+    /// Finding the 2D overlay's runs and handing them over.
+    pub overlay: u32,
+    /// The backend finishing the frame (on xa's, the translation).
+    pub end: u32,
+}
+
 /// An [`Accelerator`] a scene can hold: cloned with it (a snapshot), sent
 /// with it (the console sits behind a mutex the MCP server shares), and
 /// reachable again as its own type by the host that installed it.
@@ -103,6 +120,11 @@ pub struct Scene3d {
     /// Argument latches `0xf1..=0xf6`; a command register commits them.
     args: [u16; 8],
     stats: Stats3d,
+    /// The host's clock, if it wants [`Timing`]; the VM has none of its own.
+    clock: Option<fn() -> u32>,
+    /// This frame's, as it goes; `timing` is the last finished one.
+    timing_now: Timing,
+    timing: Timing,
 }
 
 impl Scene3d {
@@ -116,6 +138,9 @@ impl Scene3d {
             clear: 0,
             args: [0; 8],
             stats: Stats3d::default(),
+            clock: None,
+            timing_now: Timing::default(),
+            timing: Timing::default(),
         }
     }
 
@@ -129,6 +154,7 @@ impl Scene3d {
             0x1..=0x6 => self.args[reg as usize] = val,
             // draw3d(mesh, x, y, z, yaw, pitch, roll)
             0x8 => {
+                let t = self.now();
                 let bytes = mem.get(val as usize..).unwrap_or(&[]);
                 self.gte.draw(
                     bytes,
@@ -136,6 +162,8 @@ impl Scene3d {
                     [a[4], a[5], a[6]],
                     palette,
                 );
+                self.timing_now.draws += 1;
+                self.timing_now.draw += self.now().wrapping_sub(t);
             }
             // camera3d(x, y, z, yaw, pitch, roll)
             0x9 => self
@@ -162,6 +190,24 @@ impl Scene3d {
     pub fn begin_frame(&mut self) {
         self.gte.begin_frame();
         self.clear_drawn();
+        self.timing_now = Timing::default();
+    }
+
+    /// Time the frame's phases with `clock` (any monotonic counter that
+    /// wraps at 32 bits: the board's microseconds, the PC's). The VM has no
+    /// clock, being host-free; a host that wants [`timing`](Self::timing)
+    /// lends one.
+    pub fn set_clock(&mut self, clock: Option<fn() -> u32>) {
+        self.clock = clock;
+    }
+
+    /// Where the last frame's time went.
+    pub fn timing(&self) -> Timing {
+        self.timing
+    }
+
+    fn now(&self) -> u32 {
+        self.clock.map_or(0, |c| c())
     }
 
     /// Note that the 2D API drew overlay pixel `at`.
@@ -175,6 +221,20 @@ impl Scene3d {
         self.drawn
             .get(at / 32)
             .is_some_and(|w| w >> (at % 32) & 1 != 0)
+    }
+
+    /// The first overlay pixel the 2D API drew in `from..end`.
+    fn next_drawn(&self, from: usize, end: usize) -> Option<usize> {
+        let mut i = from;
+        while i < end {
+            let bits = self.drawn.get(i / 32)? >> (i % 32);
+            if bits != 0 {
+                let j = i + bits.trailing_zeros() as usize;
+                return (j < end).then_some(j);
+            }
+            i = (i / 32 + 1) * 32;
+        }
+        None
     }
 
     /// Forget the overlay: nothing the 2D API drew is laid over the scene.
@@ -200,28 +260,35 @@ impl Scene3d {
             }
             out
         };
+        let t0 = self.now();
         self.gte
             .submit(&mut *self.backend, &tile, palette, self.clear);
-        // The overlay, a run of one colour at a time. A HUD is a few hundred
-        // of these; the HSTX link carries over 600 KiB a frame.
-        for (y, row) in overlay.chunks_exact(width).enumerate() {
-            let at = y * width;
-            let mut x = 0;
-            while x < width {
-                if !self.is_drawn(at + x) {
-                    x += 1;
-                    continue;
-                }
-                let c = row[x];
-                let start = x;
-                while x < width && self.is_drawn(at + x) && row[x] == c {
-                    x += 1;
-                }
-                self.backend
-                    .fill(start as u16, y as u16, (x - start) as u16, 1, c);
+        let t1 = self.now();
+        // The overlay, a run of one colour at a time, never past a row's end.
+        // A HUD is a few hundred of these; the HSTX link carries over 600 KiB
+        // a frame. Pixels nothing drew are skipped 32 at a time: a frame
+        // with no 2D at all, demo3d's, tested 76,800 bits one by one, which
+        // on the RP2350 was a fixed share of every frame.
+        let end = (overlay.len() / width) * width;
+        let mut at = 0;
+        while let Some(p) = self.next_drawn(at, end) {
+            let row_end = (p / width + 1) * width;
+            let c = overlay[p];
+            let mut q = p + 1;
+            while q < row_end && self.is_drawn(q) && overlay[q] == c {
+                q += 1;
             }
+            let (x, y) = (p % width, p / width);
+            self.backend.fill(x as u16, y as u16, (q - p) as u16, 1, c);
+            at = q;
         }
+        let t2 = self.now();
         let frame = self.backend.end();
+        let t3 = self.now();
+        self.timing_now.submit = t1.wrapping_sub(t0);
+        self.timing_now.overlay = t2.wrapping_sub(t1);
+        self.timing_now.end = t3.wrapping_sub(t2);
+        self.timing = self.timing_now;
         // The software model is tang's: it draws tang's words and no other
         // backend's (another's picture is its own board's).
         #[cfg(feature = "raster")]

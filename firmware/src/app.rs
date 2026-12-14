@@ -59,6 +59,9 @@ pub struct FrameStats {
     /// Microseconds for the VM's frame, and for sending it.
     pub run_us: u32,
     pub send_us: u32,
+    /// Where `run_us` went in the scene, in microseconds; the rest is the
+    /// VM itself.
+    pub timing: kessel_vm::scene3d::Timing,
 }
 
 pub struct App {
@@ -120,6 +123,13 @@ impl App {
                 max_words: 0,
                 run_us: 0,
                 send_us: 0,
+                timing: kessel_vm::scene3d::Timing {
+                    draws: 0,
+                    draw: 0,
+                    submit: 0,
+                    overlay: 0,
+                    end: 0,
+                },
             },
             fps: 0,
             fps_count: 0,
@@ -289,6 +299,9 @@ impl App {
         // and `load` gave the translator a fresh mode.
         self.caps = caps[0];
         self.install_xa();
+        if let Some(scene) = self.vm.as_mut().and_then(|vm| vm.devices.scene3d_mut()) {
+            scene.set_clock(Some(|| timer::now_us() as u32));
+        }
         if self.pkt.capacity() == 0 {
             self.pkt = Vec::with_capacity(PACKET + hstx::OVERHEAD);
         }
@@ -322,6 +335,7 @@ impl App {
             return;
         };
         let (xa_stats, tang_words) = (xa.stats(), xa.tang_words().len() as u32);
+        let timing = vm.devices.scene3d().map(|s| s.timing()).unwrap_or_default();
         let t1 = timer::now_us();
         diag::stage(diag::S_SEND);
         let (packets, waits) = match self.send() {
@@ -340,6 +354,7 @@ impl App {
             max_words: self.last.max_words.max(xa_stats.words),
             run_us: (t1 - t0) as u32,
             send_us: (t2 - t1) as u32,
+            timing,
         };
         self.frame += 1;
         self.fps_count += 1;
