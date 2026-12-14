@@ -36,3 +36,16 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 debug = true   # symbols stay in the ELF for a debugger; the UF2 carries only the loaded bytes
+
+# The game's crates for speed, the rest for size. On the board this took a
+# demo3d frame down 31-38% (city 21 -> 32 fps, tunnel 35 -> 49) for 11 KB of
+# flash; the XIP cache did not punish the bigger code. The bridge, USB and
+# diag stay at "s": they are most of the image and none of the frame.
+[profile.release.package.kessel-vm]
+opt-level = 3
+
+[profile.release.package.kessel-3d]
+opt-level = 3
+
+[profile.release.package.kessel-xa]
+opt-level = 3
