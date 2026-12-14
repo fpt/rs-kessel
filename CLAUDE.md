@@ -701,10 +701,18 @@ input changes when the `Accelerator` trait lands; its output is the encoder's.
 It is checked against xa's own model — `tools/xa_render.py` draws a translated
 frame with `../xa-pico-gpu/tools/model/gpu_model.py` — not yet by a parity CRC.
 
+It draws on xa's 320×240 QVGA surface (`Mode::Qvga`, `REG_WRITE` 28 at the
+start of every frame) where the board's `CAPS` has it, and on 640×480 at 2×
+otherwise; the firmware's `surface` command picks. QVGA is one device pixel
+per console pixel, and there xa's model draws a frame pixel-identical to
+`kessel shot`'s. The `MODE` write goes in every frame, not once, so a board
+reset between frames cannot leave the game drawing at the wrong scale; a
+board without the bit never gets it, since there the write is an error.
+
 The engine's guard band is one screen beyond each edge (x −320..639, y
-−240..479 logical), which at 2× is exactly xa's. A triangle past it would be
-dropped by the translation and counted (`guard_dropped`); none is, since the
-engine clips to it.
+−240..479 logical), which at 2× is exactly xa's and at 1× well inside it. A
+triangle past it would be dropped by the translation and counted
+(`guard_dropped`); none is, since the engine clips to it.
 
 ### `crates/ffi` — `kessel-ffi`
 

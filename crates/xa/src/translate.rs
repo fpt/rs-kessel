@@ -15,10 +15,12 @@
 //! and becomes, in xa's:
 //!
 //! ```text
+//! REG_WRITE MODE      the surface, when the board has the register
 //! UPLOAD …            the same words, at xa's texture memory (+TEX_OFFSET)
 //! CLUT_WRITE          unchanged (the same command on both)
 //! BEGIN_SCENE         the same flags
-//!   SET_TEX / TRI …   doubled coordinates; SET_TEX writes a table index
+//!   SET_TEX / TRI …   coordinates at the mode's scale; SET_TEX writes a
+//!                     table index
 //!   RECT …            the overlay, inside the scene, after every triangle
 //! END_SCENE
 //! SWAP
@@ -40,7 +42,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{DEVICE_H, DEVICE_W, SCALE};
+use crate::Mode;
 
 // tang's opcodes (kessel-3d's `cmd`), and xa's where they differ.
 const T_FILL_RECT: u32 = 0x02;
@@ -52,6 +54,9 @@ const X_RECT: u32 = 0x24;
 const BEGIN_SCENE: u32 = 0x25;
 const END_SCENE: u32 = 0x26;
 const CLUT_WRITE: u32 = 0x28;
+const REG_WRITE: u32 = 0x09;
+/// `REG_WRITE`'s register 28, `MODE`: bit 0 draws on the QVGA surface.
+const REG_MODE: u32 = 28;
 
 const F_GOURAUD: u32 = 1;
 const F_TEX: u32 = 2;
@@ -66,15 +71,18 @@ pub const TEX_OFFSET: u32 = 0x14_0000 - 0x0A_0000;
 const TANG_TEX: core::ops::Range<u32> = 0x0A_0000..0x0E_0000;
 
 /// xa's guard band in 12.4 device pixels (specification §4): x −640..+1279,
-/// y −480..+959.
+/// y −480..+959, the same numbers in both modes. In QVGA, where a console
+/// pixel is one device pixel, that is twice as wide around the screen.
 pub const GUARD_X: (i32, i32) = (-640 * 16, 1279 * 16);
 pub const GUARD_Y: (i32, i32) = (-480 * 16, 959 * 16);
 
 const SCENE_MAX: u32 = 4096;
 const TILE_MAX: u16 = 1024;
 const TABLE: usize = 64;
-const TILES_X: usize = (DEVICE_W / 32) as usize;
-const TILES_Y: usize = (DEVICE_H / 32) as usize;
+/// The tile grid at its largest (VGA's 20×15). QVGA uses the top-left 10×8
+/// of it, numbered the same way (`ty * 20 + tx`).
+const TILES_X: usize = 20;
+const TILES_Y: usize = 15;
 
 /// What one frame's translation did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,7 +91,8 @@ pub struct Stats {
     pub rects: u32,
     /// Scenes sent for the frame's one tang scene: 1 unless it was split.
     pub scenes: u32,
-    /// Triangles with a vertex past xa's guard band at twice the size. tang's
+    /// Triangles with a vertex past xa's guard band at the mode's scale (only
+    /// VGA's can be: at QVGA's the band is −640..+1279 logical). tang's
     /// band is wider (−480..+800 logical); the design narrows the engine's to
     /// fit (§11.2.2). Until then they are dropped, not drawn wrong.
     pub guard_dropped: u32,
@@ -115,7 +124,8 @@ impl Binding {
     }
 }
 
-/// The tiles a primitive covers, `(x0, y0, x1, y1)` inclusive: 20×15 of them.
+/// The tiles a primitive covers, `(x0, y0, x1, y1)` inclusive: 20×15 of them
+/// in VGA, 10×8 in QVGA.
 type Tiles = (u8, u8, u8, u8);
 
 /// One primitive of the scene, already in xa's words. Small on purpose: a
@@ -130,8 +140,9 @@ struct Prim {
     tiles: Option<Tiles>,
 }
 
-/// Translates one frame. `out` is appended to. A [`Translator`] used once:
-/// a host that translates every frame keeps one instead.
+/// Translates one frame for VGA, writing no `MODE`: the translation every
+/// board has drawn. A [`Translator`] used once: a host that translates every
+/// frame keeps one instead, and sets its [`Mode`] there.
 pub fn translate(tang: &[u32], out: &mut Vec<u32>) -> Stats {
     Translator::default().translate(tang, out)
 }
@@ -147,6 +158,7 @@ pub struct Translator {
     prims_words: Vec<u32>,
     prims: Vec<Prim>,
     parts: Vec<usize>,
+    mode: Option<Mode>,
 }
 
 impl Translator {
@@ -156,6 +168,7 @@ impl Translator {
             prims_words: Vec::new(),
             prims: Vec::new(),
             parts: Vec::new(),
+            mode: None,
         }
     }
 
@@ -167,7 +180,23 @@ impl Translator {
             prims_words: Vec::with_capacity(words),
             prims: Vec::with_capacity(prims),
             parts: Vec::with_capacity(4),
+            mode: None,
         }
+    }
+
+    /// The surface to draw on. `Some` writes `MODE` at the start of every
+    /// frame, outside any scene, where the specification allows it — every
+    /// frame, so a board reset or a harness scenario between two frames
+    /// cannot leave the game drawing at the wrong scale. `None` (the
+    /// default) is VGA without the write, for a board whose `CAPS` lacks
+    /// [`crate::regs::CAPS_QVGA`]: there the write is an error.
+    pub fn set_mode(&mut self, mode: Option<Mode>) {
+        self.mode = mode;
+    }
+
+    /// The surface frames are drawn on.
+    pub fn mode(&self) -> Mode {
+        self.mode.unwrap_or_default()
     }
 
     /// Translates one frame. `out` is appended to.
@@ -176,15 +205,17 @@ impl Translator {
             prims_words,
             prims,
             parts,
+            mode,
         } = self;
         prims_words.clear();
         prims.clear();
-        translate_with(tang, out, prims_words, prims, parts)
+        translate_with(tang, *mode, out, prims_words, prims, parts)
     }
 }
 
 fn translate_with(
     tang: &[u32],
+    mode_write: Option<Mode>,
     out: &mut Vec<u32>,
     prims_words: &mut Vec<u32>,
     prims: &mut Vec<Prim>,
@@ -192,6 +223,11 @@ fn translate_with(
 ) -> Stats {
     let start = out.len();
     let mut st = Stats::default();
+    let mode = mode_write.unwrap_or_default();
+    let scale = mode.scale();
+    if let Some(m) = mode_write {
+        out.push(REG_WRITE << 24 | REG_MODE << 16 | (m == Mode::Qvga) as u32);
+    }
     // Primitives are encoded into `prims_words` and emitted at SWAP, so that
     // the overlay can join the scene and the scene can be split knowing what
     // comes after.
@@ -245,7 +281,7 @@ fn translate_with(
                 };
                 i += n;
                 let at = prims_words.len();
-                match tri(words, flags, per, prims_words) {
+                match tri(words, flags, per, mode, prims_words) {
                     Some(tiles) => {
                         prims.push(Prim {
                             at: at as u32,
@@ -272,8 +308,8 @@ fn translate_with(
                 if rw == 0 || rh == 0 {
                     continue;
                 }
-                let (x0, y0) = (x * SCALE, y * SCALE);
-                let (x1, y1) = ((x + rw) * SCALE - 1, (y + rh) * SCALE - 1);
+                let (x0, y0) = (x * scale, y * scale);
+                let (x1, y1) = ((x + rw) * scale - 1, (y + rh) * scale - 1);
                 let at = prims_words.len();
                 prims_words.push(X_RECT << 24 | (w & 0xFFFF));
                 prims_words.push((y0 as u32) << 16 | x0 as u32);
@@ -282,7 +318,7 @@ fn translate_with(
                     at: at as u32,
                     len: 3,
                     tex: None,
-                    tiles: clamp_tiles(x0, y0, x1, y1),
+                    tiles: clamp_tiles(mode, x0, y0, x1, y1),
                 });
                 st.rects += 1;
             }
@@ -307,17 +343,24 @@ fn translate_with(
     st
 }
 
-/// One tang `TRI` in xa's words: coordinates doubled, colour gains an alpha,
+/// One tang `TRI` in xa's words: coordinates scaled, colour gains an alpha,
 /// Z gains a (zero) q. Returns the tiles it covers, or `None` (and writes a
 /// partial primitive the caller truncates) when a vertex is past the band.
-fn tri(words: &[u32], flags: u32, per: usize, out: &mut Vec<u32>) -> Option<Option<Tiles>> {
+fn tri(
+    words: &[u32],
+    flags: u32,
+    per: usize,
+    mode: Mode,
+    out: &mut Vec<u32>,
+) -> Option<Option<Tiles>> {
+    let scale = mode.scale();
     out.push(words[0]);
     let (mut lx, mut ly, mut hx, mut hy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for v in 0..3 {
         let base = 1 + v * per;
         let xy = words[base];
-        let x = (xy & 0xFFFF) as u16 as i16 as i32 * SCALE;
-        let y = (xy >> 16) as u16 as i16 as i32 * SCALE;
+        let x = (xy & 0xFFFF) as u16 as i16 as i32 * scale;
+        let y = (xy >> 16) as u16 as i16 as i32 * scale;
         if x < GUARD_X.0 || x > GUARD_X.1 || y < GUARD_Y.0 || y > GUARD_Y.1 {
             return None;
         }
@@ -339,20 +382,16 @@ fn tri(words: &[u32], flags: u32, per: usize, out: &mut Vec<u32>) -> Option<Opti
             out.push(words[k]);
         }
     }
-    Some(clamp_tiles(lx >> 4, ly >> 4, hx >> 4, hy >> 4))
+    Some(clamp_tiles(mode, lx >> 4, ly >> 4, hx >> 4, hy >> 4))
 }
 
-fn clamp_tiles(x0: i32, y0: i32, x1: i32, y1: i32) -> Option<Tiles> {
-    if x1 < 0 || y1 < 0 || x0 >= DEVICE_W || y0 >= DEVICE_H {
+fn clamp_tiles(mode: Mode, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<Tiles> {
+    let (w, h) = mode.size();
+    if x1 < 0 || y1 < 0 || x0 >= w || y0 >= h {
         return None;
     }
     let c = |v: i32, hi: i32| (v.clamp(0, hi - 1) / 32) as u8;
-    Some((
-        c(x0, DEVICE_W),
-        c(y0, DEVICE_H),
-        c(x1, DEVICE_W),
-        c(y1, DEVICE_H),
-    ))
+    Some((c(x0, w), c(y0, h), c(x1, w), c(y1, h)))
 }
 
 /// Emits the scene, split where a limit would be passed.

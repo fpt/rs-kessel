@@ -80,6 +80,12 @@ pub struct App {
     xa: Vec<u32>,
     pkt: Vec<u32>,
     tr: kessel_xa::Translator,
+    /// The board's `CAPS`, read when the game starts.
+    pub caps: u8,
+    /// The surface to draw on when the board has a choice: QVGA unless
+    /// asked otherwise (`surface vga`), being a quarter of the pixels for
+    /// the same picture.
+    pub want: kessel_xa::Mode,
 }
 
 impl App {
@@ -116,7 +122,21 @@ impl App {
             xa: Vec::new(),
             pkt: Vec::new(),
             tr: kessel_xa::Translator::new(),
+            caps: 0,
+            want: kessel_xa::Mode::Qvga,
         }
+    }
+
+    /// The surface frames are drawn on: what was asked for if the board's
+    /// `CAPS` offers it, VGA otherwise. Takes effect from the next frame.
+    pub fn set_surface(&mut self, want: kessel_xa::Mode) {
+        self.want = want;
+        let has = self.caps & regs::CAPS_QVGA != 0;
+        self.tr.set_mode(has.then_some(want));
+    }
+
+    pub fn surface(&self) -> kessel_xa::Mode {
+        self.tr.mode()
     }
 
     pub fn loaded(&self) -> bool {
@@ -200,8 +220,10 @@ impl App {
     fn start(&mut self, hstx_hz: &mut u32) -> Result<(), String> {
         link::spi_pins_on();
         let mut idv = [0u8; 2];
+        let mut caps = [0u8; 1];
         let ok = link::reg_read(regs::ID, &mut idv);
         let shown = ok && link::reg_write(regs::CONTROL, regs::CONTROL_SHOW_FB);
+        let ok = ok && link::reg_read(regs::CAPS, &mut caps);
         link::spi_pins_off();
         if !ok {
             return Err("SPI: bad sync byte (is the GPU bitstream loaded?)".to_string());
@@ -216,6 +238,10 @@ impl App {
         if !shown {
             return Err("SPI: CONTROL write failed".to_string());
         }
+        // Read every start: the bitstream may have changed while stopped,
+        // and `load` gave the translator a fresh mode.
+        self.caps = caps[0];
+        self.set_surface(self.want);
         if *hstx_hz == 0 {
             *hstx_hz = link::hstx_on(false, HSTX_DIV);
             self.owns_hstx = true;

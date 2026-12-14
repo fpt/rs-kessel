@@ -23,6 +23,8 @@
 //! rom <n> <mode>     the next n bytes are a ROM (mode: VideoMode code); run it
 //! run | stop         resume / pause the game
 //! input <buttons>    the buttons held from the next frame on (0..255)
+//! surface [vga|qvga] the surface xa draws on: QVGA (320×240, doubled to
+//!                    HDMI) by default where `CAPS` has it, VGA (640×480)
 //! game               the game's state and its last frame's numbers
 //! diag [log]         why the board last reset (fault, panic or hang), with
 //!                    the USB state and events before it; `log` adds this
@@ -295,6 +297,22 @@ impl Bridge {
                 out!(self, "{{\"ok\":true,\"buttons\":{b}}}\n");
             }
             "game" => self.game(),
+            "surface" => {
+                use kessel_xa::Mode;
+                match arg {
+                    None => {}
+                    Some("vga") => self.app.set_surface(Mode::Vga),
+                    Some("qvga") => self.app.set_surface(Mode::Qvga),
+                    Some(_) => return self.error("surface: vga | qvga"),
+                }
+                let name = |m: Mode| if m == Mode::Qvga { "qvga" } else { "vga" };
+                let (now, want, caps) =
+                    (name(self.app.surface()), name(self.app.want), self.app.caps);
+                out!(
+                    self,
+                    "{{\"ok\":true,\"surface\":\"{now}\",\"want\":\"{want}\",\"caps\":{caps}}}\n"
+                );
+            }
             "diag" => self.diag(arg),
             _ => self.error("unknown command"),
         }
@@ -358,10 +376,15 @@ impl Bridge {
         let err = a.error.clone().unwrap_or_default();
         let (name, running, frame, fps, input) =
             (a.name.clone(), a.running, a.frame, a.fps, a.input);
+        let surface = if a.surface() == kessel_xa::Mode::Qvga {
+            "qvga"
+        } else {
+            "vga"
+        };
         out!(
             self,
             "{{\"ok\":true,\"game\":\"{name}\",\"running\":{running},\"frame\":{frame},\"fps\":{fps},\"buttons\":{input},\
-\"error\":\"{}\",\"last\":{{\"tang_words\":{},\"words\":{},\"tris\":{},\"rects\":{},\"scenes\":{},\"guard_dropped\":{},\
+\"surface\":\"{surface}\",\"error\":\"{}\",\"last\":{{\"tang_words\":{},\"words\":{},\"tris\":{},\"rects\":{},\"scenes\":{},\"guard_dropped\":{},\
 \"packets\":{},\"waits\":{},\"max_words\":{},\"run_us\":{},\"send_us\":{}}},\"heap\":{{\"used\":{used},\"peak\":{peak},\"size\":{size}}}}}\n",
             json_escape(&err),
             s.tang_words,

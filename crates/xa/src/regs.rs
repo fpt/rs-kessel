@@ -22,6 +22,11 @@ pub const ID_VALUE: u8 = 0x5A;
 /// `VERSION`'s bit 7: a 3D GPU bitstream.
 pub const VERSION_3D: u8 = 0x80;
 
+/// `CAPS` bit 2: the board has the QVGA surface (`REG_WRITE` 28, `MODE`).
+/// Every current bitstream does; it tells them from older ones, which take
+/// a write of register 28 as an error.
+pub const CAPS_QVGA: u8 = 4;
+
 /// `CONTROL` bit 3: show the frame buffer (0 shows the test pattern). The
 /// specification says to write it after start-up.
 pub const CONTROL_SHOW_FB: u8 = 0x08;

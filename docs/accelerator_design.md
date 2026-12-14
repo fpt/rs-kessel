@@ -808,7 +808,9 @@ after the triangles, and a scene split at 4,096 primitives, 1,024 in a tile or
 textures stay affine. Its check is xa's own model, not yet a parity CRC:
 `tools/xa_render.py` draws a translated frame with `gpu_model.py`, and
 `games/demo3d.lua` and `games/gates.lua` come out as the PC's picture at 2×.
-The steps below replace its input, not its output.
+Since 2026-12-15 it also draws on xa's 320×240 QVGA surface (`Mode::Qvga`,
+where `CAPS` has it), at 1×, and there they come out pixel-identical to the
+PC's picture. The steps below replace its input, not its output.
 
 1. Steps 1–2 of section 8, with the guard band of 11.2.2 and `Vertex.w` in the trait
    from the start. Any `Vertex` without w would be changed twice.
