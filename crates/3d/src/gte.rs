@@ -37,7 +37,7 @@
 use alloc::vec::Vec;
 
 use crate::accel::{Accelerator, Material, Vertex};
-use crate::fixed::{cos, degrees, normalize, round_shift, sin, Mat3};
+use crate::fixed::{cos, degrees, div, normalize, round_shift, sin, Mat3};
 use crate::mesh::{MeshView, F_DOUBLE, F_SEMI, F_SMOOTH, F_TEX};
 use crate::raster::SCENE_MAX_TRIS;
 
@@ -288,15 +288,18 @@ impl Gte {
                 [r as i32, g as i32, b as i32]
             };
             let mut poly = Poly::new();
+            // A flat face's corners share its normal, so they share its
+            // light: worked out once, then fogged per corner by depth.
+            let smooth = f.flags & F_SMOOTH != 0;
+            let flat_lit = (!smooth).then(|| self.lit(&orient, f.normal, base, textured));
             for k in 0..f.n {
                 let vi = f.idx[k] as usize;
-                let normal = if f.flags & F_SMOOTH != 0 {
-                    mesh.vertex(vi).1
-                } else {
-                    f.normal
+                let lit = match flat_lit {
+                    Some(c) => c,
+                    None => self.lit(&orient, mesh.vertex(vi).1, base, textured),
                 };
                 let p = verts[vi];
-                let c = self.vertex_color(&orient, normal, base, textured, p[2]);
+                let c = self.fogged(lit, textured, p[2]);
                 poly.push(CVert {
                     p,
                     c,
@@ -315,7 +318,7 @@ impl Gte {
                 bank: f.bank,
             });
             let semi = (f.flags & F_SEMI != 0).then_some((f.flags >> 4) & 3);
-            let key = clipped.iter().map(|v| v.p[2]).sum::<i64>() / clipped.len() as i64;
+            let key = div(clipped.iter().map(|v| v.p[2]).sum::<i64>(), clipped.len() as i64);
             let mut screen = [Vertex::default(); MAX_POLY];
             for (s, v) in screen.iter_mut().zip(clipped) {
                 *s = self.project(v);
@@ -342,15 +345,8 @@ impl Gte {
         self.scratch = verts;
     }
 
-    /// A vertex's colour: lit, then fogged.
-    fn vertex_color(
-        &self,
-        orient: &Mat3,
-        normal: [i32; 3],
-        base: [i32; 3],
-        textured: bool,
-        z4: i64,
-    ) -> [i64; 3] {
+    /// A colour lit from `normal`: ambient plus the directional light.
+    fn lit(&self, orient: &Mat3, normal: [i32; 3], base: [i32; 3], textured: bool) -> [i64; 3] {
         let n = orient.apply(normal.map(|c| c as i64)).map(|c| c >> 14);
         let ndotl = ((n[0] * self.light_dir[0] as i64
             + n[1] * self.light_dir[1] as i64
@@ -367,8 +363,14 @@ impl Gte {
                 ((base[k] as i64 * level) >> 7).min(255)
             };
         }
+        c
+    }
+
+    /// A lit colour fogged at view depth `z4`.
+    fn fogged(&self, lit: [i64; 3], textured: bool, z4: i64) -> [i64; 3] {
+        let mut c = lit;
         if let Some(fog) = self.fog {
-            let t = (((z4 - fog.near4) << 8) / (fog.far4 - fog.near4)).clamp(0, 256);
+            let t = div((z4 - fog.near4) << 8, fog.far4 - fog.near4).clamp(0, 256);
             for k in 0..3 {
                 let toward = if textured { 0 } else { fog.rgb[k] as i64 };
                 c[k] = (c[k] * (256 - t) + toward * t) >> 8;
@@ -392,6 +394,15 @@ impl Gte {
 
     /// Sutherland–Hodgman against [`planes`](Self::planes).
     fn clip(&self, poly: Poly) -> Poly {
+        // Most faces are inside all five planes: one look at each corner
+        // settles it, where the passes below would look five times.
+        if poly
+            .verts()
+            .iter()
+            .all(|v| self.planes(&v.p).iter().all(|&d| d >= 0))
+        {
+            return if poly.n < 3 { Poly::new() } else { poly };
+        }
         let mut cur = poly;
         for plane in 0..5 {
             if cur.n < 3 {
@@ -421,7 +432,7 @@ impl Gte {
                         (b, a, db, da)
                     };
                     let den = di - d_o;
-                    let lerp = |p: i64, q: i64| p + (q - p) * di / den;
+                    let lerp = |p: i64, q: i64| p + div((q - p) * di, den);
                     out.push(CVert {
                         p: [0, 1, 2].map(|k| lerp(inn.p[k], out_v.p[k])),
                         c: [0, 1, 2].map(|k| lerp(inn.c[k], out_v.c[k])),
@@ -441,11 +452,11 @@ impl Gte {
         let z = v.p[2].max(1);
         // Clipping keeps a vertex on the band; rounding can put it a fraction
         // past, so the band is also a clamp.
-        let sx = (CX16 + self.f16 * v.p[0] / z).clamp(GB_X.0 * 16, GB_X.1 * 16);
-        let sy = (CY16 - self.f16 * v.p[1] / z).clamp(GB_Y.0 * 16, GB_Y.1 * 16);
+        let sx = (CX16 + div(self.f16 * v.p[0], z)).clamp(GB_X.0 * 16, GB_X.1 * 16);
+        let sy = (CY16 - div(self.f16 * v.p[1], z)).clamp(GB_Y.0 * 16, GB_Y.1 * 16);
         // 1/z is what is linear across the screen, so it is what the GPU may
         // interpolate: 0 at the near plane, toward 65535 far away.
-        let zb = (65535 - (self.near4 << 16) / z).clamp(0, 65534);
+        let zb = (65535 - div(self.near4 << 16, z)).clamp(0, 65534);
         Vertex {
             x: sx as i16,
             y: sy as i16,

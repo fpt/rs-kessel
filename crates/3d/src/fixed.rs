@@ -188,6 +188,21 @@ impl Mat3 {
     }
 }
 
+/// `n / d`, truncating exactly as `/` does, by 32-bit division when both
+/// fit. The RP2350's Cortex-M33 divides 32 bits in one instruction and 64
+/// in a library routine, and the engine's quotients nearly always fit: a
+/// vertex's projection was three of those calls. The answer is the same
+/// either way, so the PC and the board still agree to the bit.
+#[inline]
+pub fn div(n: i64, d: i64) -> i64 {
+    let fits = |v: i64| v as i32 as i64 == v;
+    if fits(n) && fits(d) && !(n == i32::MIN as i64 && d == -1) {
+        (n as i32 / d as i32) as i64
+    } else {
+        n / d
+    }
+}
+
 /// `v >> shift`, rounded to nearest (ties toward +∞), for a signed value.
 pub fn round_shift(v: i64, shift: u32) -> i64 {
     (v + (1 << (shift - 1))) >> shift
@@ -196,6 +211,44 @@ pub fn round_shift(v: i64, shift: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use alloc::vec::Vec;
+
+    #[test]
+    fn div_is_division() {
+        let edges = [
+            0i64,
+            1,
+            -1,
+            7,
+            -7,
+            i32::MAX as i64,
+            i32::MIN as i64,
+            i32::MAX as i64 + 1,
+            i32::MIN as i64 - 1,
+            1 << 40,
+            -(1 << 40),
+            i64::MAX,
+            i64::MIN + 1,
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as i64) >> (seed % 40)
+        };
+        let mut pairs: Vec<(i64, i64)> = edges
+            .iter()
+            .flat_map(|&n| edges.iter().map(move |&d| (n, d)))
+            .collect();
+        pairs.extend((0..100_000).map(|_| (next(), next())));
+        for (n, d) in pairs {
+            if d != 0 && !(n == i64::MIN && d == -1) {
+                assert_eq!(div(n, d), n / d, "{n} / {d}");
+            }
+        }
+    }
 
     #[test]
     fn the_table_hits_the_landmarks() {
