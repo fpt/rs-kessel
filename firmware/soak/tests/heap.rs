@@ -29,7 +29,7 @@ use kessel_vm::vm::{cap, Vm};
 use kessel_xa::Xa;
 
 /// The board's heap, as `game` reports it (`heap.size`).
-const HEAP_SIZE: usize = 448_584;
+const HEAP_SIZE: usize = 405_488;
 /// What a frame may still allocate at the worst moment.
 const HEADROOM: usize = 32 * 1024;
 

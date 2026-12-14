@@ -40,6 +40,30 @@ SECTIONS
     ASSERT(ADDR(.start_block) + SIZEOF(.start_block) <= ORIGIN(FLASH) + 4096,
            "the IMAGE_DEF block must lie in the first 4 KB of flash")
 
+    /* The diagnostic record (src/diag.rs): first in RAM so its address does
+     * not move between builds, and never cleared, so it outlives a watchdog
+     * reset and the next boot can report what the last one died of. */
+    .uninit (NOLOAD) : ALIGN(8)
+    {
+        KEEP(*(.uninit .uninit.*));
+        . = ALIGN(8);
+    } > RAM
+
+    /* The game's hot code, run from SRAM: the VM, the 3D engine and xa's
+     * backend. From flash it runs through a 16 KB cache that the three
+     * together (~26 KB) and everything between them do not fit, and the
+     * board measured ~150 cycles a VM instruction. Copied at reset like
+     * .data. Before .text, because a section goes to the first rule that
+     * matches it; after .uninit, which must stay at the start of RAM. */
+    .ramtext : ALIGN(4)
+    {
+        __sramtext = .;
+        *(.text.*kessel_vm* .text.*kessel_3d* .text.*kessel_xa*);
+        . = ALIGN(4);
+        __eramtext = .;
+    } > RAM AT > FLASH
+    __siramtext = LOADADDR(.ramtext);
+
     .text : ALIGN(4)
     {
         *(.text .text.*);
@@ -50,15 +74,6 @@ SECTIONS
         *(.rodata .rodata.*);
         . = ALIGN(4);
     } > FLASH
-
-    /* The diagnostic record (src/diag.rs): first in RAM so its address does
-     * not move between builds, and never cleared, so it outlives a watchdog
-     * reset and the next boot can report what the last one died of. */
-    .uninit (NOLOAD) : ALIGN(8)
-    {
-        KEEP(*(.uninit .uninit.*));
-        . = ALIGN(8);
-    } > RAM
 
     .data : ALIGN(4)
     {
