@@ -318,7 +318,10 @@ impl Gte {
                 bank: f.bank,
             });
             let semi = (f.flags & F_SEMI != 0).then_some((f.flags >> 4) & 3);
-            let key = div(clipped.iter().map(|v| v.p[2]).sum::<i64>(), clipped.len() as i64);
+            let key = div(
+                clipped.iter().map(|v| v.p[2]).sum::<i64>(),
+                clipped.len() as i64,
+            );
             let mut screen = [Vertex::default(); MAX_POLY];
             for (s, v) in screen.iter_mut().zip(clipped) {
                 *s = self.project(v);
