@@ -163,7 +163,7 @@ impl Vm {
             if local >= cap_cycles {
                 break RunOutcome::CapExceeded;
             }
-            self.step();
+            self.step_inline();
             local += 1;
         };
         // Drop the sentinel and any partial frames left by an abandoned vector.
@@ -184,6 +184,14 @@ impl Vm {
 
     /// Execute a single instruction. No-op if halted.
     pub fn step(&mut self) {
+        self.step_inline();
+    }
+
+    /// [`step`](Self::step), inlined into the frame loop. As a call, every
+    /// VM instruction paid the M33 a nine-register save and restore and a
+    /// stack frame; inlined, the frame loop pays them once a frame.
+    #[inline(always)]
+    fn step_inline(&mut self) {
         if self.halted {
             return;
         }
@@ -197,6 +205,7 @@ impl Vm {
         self.exec(op);
     }
 
+    #[inline(always)]
     fn exec(&mut self, op: Op) {
         use Op::*;
         match op {
@@ -331,12 +340,14 @@ impl Vm {
 
     // ---- helpers ----
 
+    #[inline(always)]
     fn fetch8(&mut self) -> u8 {
         let b = self.mem[self.pc as usize];
         self.pc = self.pc.wrapping_add(1);
         b
     }
 
+    #[inline(always)]
     fn binop(&mut self, f: impl FnOnce(u16, u16) -> Option<u16>) {
         // ( a b -- f(a,b) ); b is the top of stack.
         if let (Some(b), Some(a)) = (self.pop(), self.pop()) {
@@ -347,6 +358,7 @@ impl Vm {
         }
     }
 
+    #[inline(always)]
     fn push(&mut self, v: u16) {
         if self.data.sp >= STACK_SIZE {
             return self.trap("data stack overflow".into());
@@ -355,6 +367,7 @@ impl Vm {
         self.data.sp += 1;
     }
 
+    #[inline(always)]
     fn pop(&mut self) -> Option<u16> {
         if self.data.sp == 0 {
             self.trap("data stack underflow".into());
@@ -365,6 +378,7 @@ impl Vm {
     }
 
     /// Peek `depth` below the top (0 = top). None (and a fault) if too shallow.
+    #[inline(always)]
     fn peek(&mut self, depth: usize) -> Option<u16> {
         if self.data.sp <= depth {
             self.trap("data stack underflow".into());
@@ -373,6 +387,7 @@ impl Vm {
         Some(self.data.cells[self.data.sp - 1 - depth])
     }
 
+    #[inline(always)]
     fn rpush(&mut self, v: u16) -> bool {
         if self.ret.sp >= STACK_SIZE {
             self.trap("return stack overflow".into());
@@ -383,6 +398,7 @@ impl Vm {
         true
     }
 
+    #[inline(always)]
     fn rpop(&mut self) -> Option<u16> {
         if self.ret.sp == 0 {
             self.trap("return stack underflow".into());
@@ -392,6 +408,10 @@ impl Vm {
         Some(self.ret.cells[self.ret.sp])
     }
 
+    // Cold and out of line: the fault paths' formatting stays out of the
+    // interpreter's hot loop and its registers.
+    #[cold]
+    #[inline(never)]
     fn trap(&mut self, msg: String) {
         if self.fault.is_none() {
             self.fault = Some(msg);
