@@ -57,14 +57,19 @@ pub struct Stats3d {
     pub words: u32,
 }
 
+/// See `Scene3d::new`.
+const WORDS_RESERVE: usize = 8192;
+
 #[derive(Clone)]
 pub struct Scene3d {
     gte: Gte,
     cache: TexCache,
     #[cfg(feature = "raster")]
     gpu: SoftGpu,
-    /// Which overlay pixels the 2D API drew this frame.
-    pub(crate) drawn: Vec<bool>,
+    /// Which overlay pixels the 2D API drew this frame: one bit a pixel.
+    /// A bit, not a `bool`: at 320×240 a byte apiece is 75 KB, a sixth of
+    /// the RP2350's whole heap, and the board ran out of it.
+    drawn: Vec<u32>,
     /// `cls`'s colour: the scene clears to it.
     pub(crate) clear: u8,
     /// Argument latches `0xf1..=0xf6`; a command register commits them.
@@ -80,10 +85,15 @@ impl Scene3d {
             cache: TexCache::default(),
             #[cfg(feature = "raster")]
             gpu: SoftGpu::new(),
-            drawn: vec![false; pixels],
+            drawn: vec![0; pixels.div_ceil(32)],
             clear: 0,
             args: [0; 8],
-            words: Vec::new(),
+            // A frame's words, reserved up front (32 KB; demo3d peaks near
+            // 8k words) rather than grown by doubling the first time a big
+            // frame comes: on the RP2350 the doubling is a 32 KB block
+            // wanted while the 16 KB one is still held, on a heap the game
+            // has already broken up.
+            words: Vec::with_capacity(WORDS_RESERVE),
             stats: Stats3d::default(),
         }
     }
@@ -130,7 +140,23 @@ impl Scene3d {
 
     pub fn begin_frame(&mut self) {
         self.gte.begin_frame();
-        self.drawn.fill(false);
+        self.clear_drawn();
+    }
+
+    /// Note that the 2D API drew overlay pixel `at`.
+    pub(crate) fn mark_drawn(&mut self, at: usize) {
+        if let Some(w) = self.drawn.get_mut(at / 32) {
+            *w |= 1 << (at % 32);
+        }
+    }
+
+    fn is_drawn(&self, at: usize) -> bool {
+        self.drawn.get(at / 32).is_some_and(|w| w >> (at % 32) & 1 != 0)
+    }
+
+    /// Forget the overlay: nothing the 2D API drew is laid over the scene.
+    pub(crate) fn clear_drawn(&mut self) {
+        self.drawn.fill(0);
     }
 
     /// Build the frame's words and run them. `overlay` is the 2D index layer
@@ -166,16 +192,16 @@ impl Scene3d {
         // The overlay, a run of one colour at a time. A HUD is a few hundred
         // of these; the HSTX link carries over 600 KiB a frame.
         for (y, row) in overlay.chunks_exact(width).enumerate() {
-            let drawn = &self.drawn[y * width..(y + 1) * width];
+            let at = y * width;
             let mut x = 0;
             while x < width {
-                if !drawn[x] {
+                if !self.is_drawn(at + x) {
                     x += 1;
                     continue;
                 }
                 let c = row[x];
                 let start = x;
-                while x < width && drawn[x] && row[x] == c {
+                while x < width && self.is_drawn(at + x) && row[x] == c {
                     x += 1;
                 }
                 cmd::fill_rect(

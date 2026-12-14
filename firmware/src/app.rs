@@ -32,6 +32,14 @@ use crate::rp::{edges, timer};
 /// the GPU drains the other.
 const PACKET: usize = 1024;
 
+/// The translated frame's buffer, and the translator's own, reserved once at
+/// load: about twice what a demo3d frame takes (4.6k words, 330 triangles).
+/// Grown a frame at a time instead, a doubling came due after an hour of
+/// play, when the heap no longer had a gap that size, and the board
+/// panicked out of memory with 60 KB free.
+const XA_RESERVE: usize = 8192;
+const PRIMS_RESERVE: usize = 1024;
+
 /// HSTX's default when the game starts it: clk_sys / 2, 37.5 MB/s — the
 /// fastest setting both boards were measured clean at.
 const HSTX_DIV: u32 = 2;
@@ -42,6 +50,9 @@ pub struct FrameStats {
     pub xa: kessel_xa::Stats,
     pub packets: u32,
     pub waits: u32,
+    /// The most xa words any frame of this run has taken: how close the
+    /// game comes to `XA_RESERVE`.
+    pub max_words: u32,
     /// Microseconds for the VM's frame, and for sending it.
     pub run_us: u32,
     pub send_us: u32,
@@ -68,6 +79,7 @@ pub struct App {
     fps_since: u64,
     xa: Vec<u32>,
     pkt: Vec<u32>,
+    tr: kessel_xa::Translator,
 }
 
 impl App {
@@ -94,6 +106,7 @@ impl App {
                 },
                 packets: 0,
                 waits: 0,
+                max_words: 0,
                 run_us: 0,
                 send_us: 0,
             },
@@ -102,6 +115,7 @@ impl App {
             fps_since: 0,
             xa: Vec::new(),
             pkt: Vec::new(),
+            tr: kessel_xa::Translator::new(),
         }
     }
 
@@ -127,8 +141,13 @@ impl App {
             return Err("init halted".to_string());
         }
         self.vm = Some(vm);
+        // Before the first frame breaks the heap up: see XA_RESERVE.
+        self.xa = Vec::with_capacity(XA_RESERVE);
+        self.tr = kessel_xa::Translator::with_capacity(PRIMS_RESERVE, XA_RESERVE);
+        self.pkt = Vec::with_capacity(PACKET + hstx::OVERHEAD);
         self.name = name.to_string();
         self.frame = 0;
+        self.last = FrameStats::default();
         self.error = None;
         self.resume();
         Ok(())
@@ -149,6 +168,7 @@ impl App {
     pub fn heap_frees(&mut self) {
         self.xa = Vec::new();
         self.pkt = Vec::new();
+        self.tr = kessel_xa::Translator::new();
     }
 
     fn stop(&mut self, why: String) {
@@ -225,7 +245,7 @@ impl App {
         let t1 = timer::now_us();
         self.xa.clear();
         diag::stage(diag::S_XLATE);
-        let xa_stats = kessel_xa::translate(scene.words(), &mut self.xa);
+        let xa_stats = self.tr.translate(scene.words(), &mut self.xa);
         let tang_words = scene.words().len() as u32;
         diag::stage(diag::S_SEND);
         let (packets, waits) = match self.send() {
@@ -241,6 +261,7 @@ impl App {
             xa: xa_stats,
             packets,
             waits,
+            max_words: self.last.max_words.max(xa_stats.words),
             run_us: (t1 - t0) as u32,
             send_us: (t2 - t1) as u32,
         };

@@ -362,7 +362,7 @@ impl Bridge {
             self,
             "{{\"ok\":true,\"game\":\"{name}\",\"running\":{running},\"frame\":{frame},\"fps\":{fps},\"buttons\":{input},\
 \"error\":\"{}\",\"last\":{{\"tang_words\":{},\"words\":{},\"tris\":{},\"rects\":{},\"scenes\":{},\"guard_dropped\":{},\
-\"packets\":{},\"waits\":{},\"run_us\":{},\"send_us\":{}}},\"heap\":{{\"used\":{used},\"peak\":{peak},\"size\":{size}}}}}\n",
+\"packets\":{},\"waits\":{},\"max_words\":{},\"run_us\":{},\"send_us\":{}}},\"heap\":{{\"used\":{used},\"peak\":{peak},\"size\":{size}}}}}\n",
             json_escape(&err),
             s.tang_words,
             s.xa.words,
@@ -372,6 +372,7 @@ impl Bridge {
             s.xa.guard_dropped,
             s.packets,
             s.waits,
+            s.max_words,
             s.run_us,
             s.send_us
         );

@@ -16,7 +16,8 @@
 //! wider than xa's at twice the size, so a triangle past xa's band is dropped
 //! and counted rather than drawn wrong ([`Stats::guard_dropped`]).
 //!
-//! - [`translate`]: tang frame words → xa frame words.
+//! - [`translate`]: tang frame words → xa frame words; a [`Translator`]
+//!   keeps its buffers from one frame to the next.
 //! - [`hstx`]: the HSTX packet (magic, length, words, CRC-16).
 //! - [`regs`]: the register map the firmware reads over SPI.
 
@@ -28,7 +29,7 @@ pub mod hstx;
 pub mod regs;
 mod translate;
 
-pub use translate::{translate, Stats, GUARD_X, GUARD_Y, TEX_OFFSET};
+pub use translate::{translate, Stats, Translator, GUARD_X, GUARD_Y, TEX_OFFSET};
 
 /// The device screen: Kessel3D's 320×240 at twice the size, on both boards.
 pub const DEVICE_W: i32 = 640;
