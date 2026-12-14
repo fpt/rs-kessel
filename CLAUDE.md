@@ -1010,6 +1010,11 @@ kessel/
   the PC's features and a different heap; `.cargo/config.toml` there sets
   `host-tuple` to undo the firmware's RP2350 target. The PC's wider pointers
   make it the stricter host. `XA_RESERVE` and friends mirror `app.rs`.
+  `cargo run --release --example frame_time` there splits a demo3d frame,
+  scene by scene, into the VM, `draw3d`, `submit`, the overlay scan and the
+  backend's `end` (`Scene3d::set_clock`, `timing()`); the board reports the
+  same split in `game`'s `timing`. The PC gives proportions, the board the
+  numbers: no flash cache to miss here, and 64-bit division is in hardware.
 - `crates/audio/tests/docs.rs` guards the other direction from the corpus: every
   field name shown in an `instrument`/`sfx`/`fx` block in `docs/VM_AUDIO.md` or
   `docs/SYNTH.md` must be one `set_instrument_field` and friends accept. The

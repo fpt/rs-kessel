@@ -396,7 +396,8 @@ impl Bridge {
             self,
             "{{\"ok\":true,\"game\":\"{name}\",\"running\":{running},\"frame\":{frame},\"fps\":{fps},\"buttons\":{input},\
 \"surface\":\"{surface}\",\"error\":\"{}\",\"last\":{{\"tang_words\":{},\"words\":{},\"tris\":{},\"rects\":{},\"scenes\":{},\"guard_dropped\":{},\"persp\":{},\
-\"packets\":{},\"waits\":{},\"max_words\":{},\"run_us\":{},\"send_us\":{}}},\"heap\":{{\"used\":{used},\"peak\":{peak},\"size\":{size}}}}}\n",
+\"packets\":{},\"waits\":{},\"max_words\":{},\"run_us\":{},\"send_us\":{},\
+\"timing\":{{\"draws\":{},\"draw_us\":{},\"submit_us\":{},\"overlay_us\":{},\"end_us\":{}}}}},\"heap\":{{\"used\":{used},\"peak\":{peak},\"size\":{size}}}}}\n",
             json_escape(&err),
             s.tang_words,
             s.xa.words,
@@ -409,7 +410,12 @@ impl Bridge {
             s.waits,
             s.max_words,
             s.run_us,
-            s.send_us
+            s.send_us,
+            s.timing.draws,
+            s.timing.draw,
+            s.timing.submit,
+            s.timing.overlay,
+            s.timing.end
         );
     }
 
