@@ -1,8 +1,7 @@
 //! The parity scene, shared by `tests/parity.rs` and `examples/parity_scene.rs`.
 
-use kessel_3d::cmd;
 use kessel_3d::mesh::{compile, SpriteRef};
-use kessel_3d::{clut_from_palette, frame_crc, Gte, SoftGpu, TexCache};
+use kessel_3d::{frame_crc, Accelerator, Gte, SoftGpu, Tang};
 
 /// A palette with a little of everything: greys, a colour ramp, and a true
 /// black at a non-zero nibble (the CLUT has to keep it opaque).
@@ -21,8 +20,14 @@ pub fn palette() -> [(u8, u8, u8); 256] {
     p[8] = (200, 40, 40);
     p[9] = (40, 160, 60);
     p[10] = (60, 80, 220);
+    // The clear colour and the HUD's, at entries no face or bank reads.
+    p[CLEAR as usize] = (20, 20, 40);
+    p[HUD as usize] = (255, 255, 0);
     p
 }
+
+const CLEAR: u8 = 254;
+const HUD: u8 = 255;
 
 /// Sheet tile `t`: a diagonal ramp of nibbles with a transparent notch, so
 /// texel order, the nibble-0 rule and the bank offset all show.
@@ -157,17 +162,11 @@ pub fn words() -> Vec<u32> {
     }
     gte.draw(&panes, [0, 0, -60], [0, 0, 0x1000], &pal);
 
-    let mut out = Vec::new();
-    let mut cache = TexCache::default();
-    gte.emit(
-        &mut out,
-        &mut cache,
-        &tile,
-        &clut_from_palette(&pal),
-        cmd::to565(20, 20, 40),
-    );
-    cmd::fill_rect(&mut out, 4, 4, 40, 6, 0xFFE0);
-    cmd::swap(&mut out);
+    let mut tang = Tang::new();
+    gte.submit(&mut tang, &tile, &pal, CLEAR);
+    tang.fill(4, 4, 40, 6, HUD);
+    tang.end();
+    let out = tang.words().to_vec();
     let stats = gte.stats();
     assert!(stats.tris > 30, "{stats:?}");
     out

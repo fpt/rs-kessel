@@ -36,7 +36,7 @@
 
 use alloc::vec::Vec;
 
-use crate::cmd::{self, TexState, TriVertex, FLAG_GOURAUD, FLAG_SEMI, FLAG_TEX, FLAG_Z};
+use crate::accel::{Accelerator, Material, Vertex};
 use crate::fixed::{cos, degrees, normalize, round_shift, sin, Mat3};
 use crate::mesh::{MeshView, F_DOUBLE, F_SEMI, F_SMOOTH, F_TEX};
 use crate::raster::SCENE_MAX_TRIS;
@@ -54,11 +54,6 @@ const GB_Y: (i64, i64) = (-240, 479);
 /// The neutral light level: 1×.
 pub const NEUTRAL: u8 = 128;
 
-/// Where textures go in the GPU's SDRAM, in words: byte `0x280000`, which
-/// the spec leaves to the application, up to the Z buffer at `0x380000`.
-pub const TEX_BASE: u32 = 0xA_0000;
-pub const TEX_END: u32 = 0xE_0000;
-
 /// A texture as a face names it: a run of sheet tiles, its size, and the
 /// sprite bank its nibbles are read through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,10 +66,8 @@ pub struct TexKey {
 
 #[derive(Clone, Copy, Debug)]
 struct Tri {
-    flags: u8,
-    color: u16,
-    vs: [TriVertex; 3],
-    tex: Option<TexKey>,
+    vs: [Vertex; 3],
+    m: Material,
 }
 
 /// What a frame's geometry cost, for the observation record.
@@ -88,8 +81,6 @@ pub struct GteStats {
     pub dropped: u32,
     /// `draw3d` calls whose address held no mesh.
     pub bad_meshes: u32,
-    /// Textures the SDRAM region had no room for; their faces draw flat.
-    pub tex_overflow: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,7 +316,7 @@ impl Gte {
             });
             let semi = (f.flags & F_SEMI != 0).then_some((f.flags >> 4) & 3);
             let key = clipped.iter().map(|v| v.p[2]).sum::<i64>() / clipped.len() as i64;
-            let mut screen = [TriVertex::default(); MAX_POLY];
+            let mut screen = [Vertex::default(); MAX_POLY];
             for (s, v) in screen.iter_mut().zip(clipped) {
                 *s = self.project(v);
             }
@@ -335,7 +326,10 @@ impl Gte {
                     continue;
                 }
                 let vs = [screen[0], screen[k], screen[k + 1]];
-                let tri = make_tri(vs, tex, semi);
+                let tri = Tri {
+                    vs,
+                    m: Material { tex, blend: semi },
+                };
                 match semi {
                     Some(_) => {
                         let order = self.semi.len() as u32;
@@ -443,7 +437,7 @@ impl Gte {
         cur
     }
 
-    fn project(&self, v: &CVert) -> TriVertex {
+    fn project(&self, v: &CVert) -> Vertex {
         let z = v.p[2].max(1);
         // Clipping keeps a vertex on the band; rounding can put it a fraction
         // past, so the band is also a clamp.
@@ -452,28 +446,29 @@ impl Gte {
         // 1/z is what is linear across the screen, so it is what the GPU may
         // interpolate: 0 at the near plane, toward 65535 far away.
         let zb = (65535 - (self.near4 << 16) / z).clamp(0, 65534);
-        TriVertex {
+        Vertex {
             x: sx as i16,
             y: sy as i16,
             rgb: v.c.map(|c| c.clamp(0, 255) as u8),
             z: zb as u16,
+            w: z.min(u32::MAX as i64) as u32,
             u: v.uv[0].clamp(0, 0xFFFF) as u16,
             v: v.uv[1].clamp(0, 0xFFFF) as u16,
         }
     }
 
-    /// The scene, as words: textures first, then the palette as the CLUT,
-    /// then every triangle between `BEGIN_SCENE` and `END_SCENE`. The caller
-    /// appends whatever it draws over the scene, and `SWAP`.
+    /// The frame, to a backend: every texture its faces name, then the
+    /// scene — opaque faces in draw order, then semi-transparent ones far to
+    /// near — cleared to palette entry `clear`. The caller sends the overlay
+    /// and ends the frame.
     ///
     /// `tile(t)` reads sheet tile `t` (32 bytes, 4bpp, one row per 4 bytes).
-    pub fn emit(
+    pub fn submit(
         &mut self,
-        out: &mut Vec<u32>,
-        cache: &mut TexCache,
+        accel: &mut dyn Accelerator,
         tile: &dyn Fn(u16) -> [u8; 32],
-        clut: &[u16; 256],
-        clear: u16,
+        palette: &[(u8, u8, u8); 256],
+        clear: u8,
     ) {
         // The queues are walked where they are, never moved out or collected
         // into a new list: they keep their capacity from frame to frame, so
@@ -490,175 +485,27 @@ impl Gte {
         semi.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let order = || opaque.iter().copied().chain(semi.iter().map(|s| s.2));
 
-        // Uploads must land before the scene that samples them.
-        let mut bases: Vec<(TexKey, Option<u32>)> = Vec::new();
+        accel.palette(palette);
+        // Resources before the scene: a backend that uploads ahead of it
+        // need not hold the triangles back. In first use; a mesh's faces
+        // mostly share one, and the backend ignores one it already has.
+        let mut last = None;
         for t in order() {
-            if let Some(key) = t.tex {
-                if !bases.iter().any(|(k, _)| *k == key) {
-                    let base = cache.ensure(key, tile, out);
-                    if base.is_none() {
-                        stats.tex_overflow += 1;
-                    }
-                    bases.push((key, base));
-                }
+            if let Some(key) = t.m.tex.filter(|k| last != Some(*k)) {
+                accel.texture(key, tile);
+                last = Some(key);
             }
         }
-        cmd::clut_write(out, 0, clut);
-        cmd::begin_scene(out, cmd::SCENE_CLEAR | cmd::SCENE_CLEAR_Z, clear);
-        let mut bound: Option<TexState> = None;
-        for mut t in order() {
-            if let Some(key) = t.tex {
-                match bases.iter().find(|(k, _)| *k == key).and_then(|(_, b)| *b) {
-                    Some(base) => {
-                        let state = TexState {
-                            fmt: cmd::TEX_4BPP,
-                            clut_off: key.bank << 4,
-                            wl: key.wl,
-                            hl: key.hl,
-                            base,
-                        };
-                        if bound != Some(state) {
-                            cmd::set_tex(out, &state);
-                            bound = Some(state);
-                        }
-                    }
-                    // No room for the texture: draw the face lit but bare,
-                    // rather than sampling some other texture's memory.
-                    None => t.flags = (t.flags & !FLAG_TEX) | FLAG_GOURAUD,
-                }
-            }
-            cmd::tri(out, t.flags, t.color, &t.vs);
+        accel.begin(clear);
+        for t in order() {
+            accel.tri(&t.vs, t.m);
             stats.tris += 1;
         }
-        cmd::end_scene(out);
-        // Emitted once: a second `emit` before the next frame draws nothing,
-        // as it did when the queues were taken.
+        // Submitted once: a second `submit` before the next frame draws
+        // nothing, as it did when the queues were taken.
         opaque.clear();
         semi.clear();
     }
-}
-
-fn make_tri(vs: [TriVertex; 3], tex: Option<TexKey>, semi: Option<u8>) -> Tri {
-    let mut flags = FLAG_Z;
-    let mut color = 0;
-    if tex.is_some() {
-        flags |= FLAG_TEX;
-        // A texel at 1× is the texel: skip three colour words when every
-        // vertex is neutral.
-        if vs.iter().any(|v| v.rgb != [NEUTRAL; 3]) {
-            flags |= FLAG_GOURAUD;
-        }
-    } else if vs.iter().all(|v| v.rgb == vs[0].rgb) {
-        let [r, g, b] = vs[0].rgb;
-        color = cmd::to565(r, g, b);
-    } else {
-        flags |= FLAG_GOURAUD;
-    }
-    if let Some(mode) = semi {
-        flags |= FLAG_SEMI | mode << 4;
-    }
-    Tri {
-        flags,
-        color,
-        vs,
-        tex,
-    }
-}
-
-/// Which textures are in the GPU's SDRAM, where, and with what contents.
-///
-/// A texture gets a slot the first time a frame uses it, aligned to its own
-/// size as the GPU requires, and keeps it. Each frame its tiles are read
-/// again and re-uploaded only if they changed — so a game that animates a
-/// texture by rewriting its sprite pays for exactly that.
-///
-/// This is derived state: the pixels never depend on *where* a texture went,
-/// only on what was in it. A host whose GPU lost its SDRAM (a reconfigure, a
-/// snapshot restored on the board) calls [`invalidate`](Self::invalidate)
-/// and the next frame uploads everything again.
-#[derive(Clone, Debug, Default)]
-pub struct TexCache {
-    slots: Vec<Slot>,
-    next: u32,
-}
-
-#[derive(Clone, Debug)]
-struct Slot {
-    key: (u16, u8, u8),
-    base: u32,
-    words: Vec<u32>,
-}
-
-impl TexCache {
-    pub fn invalidate(&mut self) {
-        for s in &mut self.slots {
-            s.words.clear();
-        }
-    }
-
-    /// The SDRAM word address of `key`'s texture, uploading it first if it
-    /// is new or its tiles changed. `None` when the region is full.
-    pub fn ensure(
-        &mut self,
-        key: TexKey,
-        tile: &dyn Fn(u16) -> [u8; 32],
-        out: &mut Vec<u32>,
-    ) -> Option<u32> {
-        // The bank is a CLUT offset, not texture memory: two banks of one
-        // sprite share a slot.
-        let id = (key.tile, key.wl, key.hl);
-        let tiles = 1u32 << (key.wl as u32 - 3 + key.hl as u32 - 3);
-        let mut words = Vec::with_capacity(tiles as usize * 8);
-        for t in 0..tiles {
-            let bytes = tile(key.tile.wrapping_add(t as u16));
-            for row in bytes.chunks_exact(4) {
-                words.push(u32::from_be_bytes([row[0], row[1], row[2], row[3]]));
-            }
-        }
-        let at = match self.slots.iter().position(|s| s.key == id) {
-            Some(at) => at,
-            None => {
-                let size = words.len() as u32;
-                let base = (TEX_BASE + self.next).next_multiple_of(size);
-                if base + size > TEX_END {
-                    return None;
-                }
-                self.next = base + size - TEX_BASE;
-                self.slots.push(Slot {
-                    key: id,
-                    base,
-                    words: Vec::new(),
-                });
-                self.slots.len() - 1
-            }
-        };
-        let slot = &mut self.slots[at];
-        if slot.words != words {
-            cmd::upload(out, slot.base, &words);
-            slot.words = words;
-        }
-        Some(slot.base)
-    }
-}
-
-/// The CLUT a 4bpp texture is read through: the palette, with Kessel's sprite
-/// rule kept — nibble 0 is transparent in every bank, so entries `16k` are
-/// `0x0000`, the GPU's transparent texel. Any *other* entry that truncates to
-/// `0x0000` is nudged to the darkest green there is, so a black texel stays a
-/// black texel instead of a hole.
-pub fn clut_from_palette(palette: &[(u8, u8, u8); 256]) -> [u16; 256] {
-    let mut clut = [0u16; 256];
-    for (i, &(r, g, b)) in palette.iter().enumerate() {
-        clut[i] = if i % 16 == 0 {
-            0
-        } else {
-            match cmd::to565(r, g, b) {
-                0 => 0x0020,
-                c => c,
-            }
-        };
-    }
-    clut
 }
 
 #[cfg(test)]
@@ -683,7 +530,7 @@ mod tests {
         };
         let mut gte = Gte::new();
         gte.camera([0, 0, -200], 0, 0, 0);
-        let mut cache = TexCache::default();
+        let mut tang = crate::tang::Tang::new();
         for _ in 0..2000 {
             let mut bytes = vec![0u8; 600];
             for b in bytes.iter_mut() {
@@ -700,8 +547,8 @@ mod tests {
                 [next() as u16, next() as u16, 0],
                 &palette,
             );
-            let mut out = Vec::new();
-            gte.emit(&mut out, &mut cache, &tile, &[0x1234; 256], 0);
+            gte.submit(&mut tang, &tile, &palette, 0);
+            tang.end();
         }
     }
 

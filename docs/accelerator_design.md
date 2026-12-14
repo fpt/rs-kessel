@@ -2,9 +2,9 @@
 
 **Status: the agreed direction (2026-12-10; section 11 and the `Vertex` and
 guard-band changes it forced, 2026-12-12; xa's 320×240 build dropped,
-2026-12-13). Implemented so far: the guard band of 11.2.2, and a first stage
-of the xa backend that translates tang's words (11.6, stage 0). The trait
-itself is not.**
+2026-12-13). Implemented so far: the guard band of 11.2.2, a first stage
+of the xa backend that translates tang's words (11.6, stage 0), and step 1 of
+section 8 — the trait, with `Vertex.w`, and the `tang` backend (2026-12-15).**
 It revises two decisions `CLAUDE.md` listed under Kessel3D as settled; section 9
 names them, and `CLAUDE.md` now says the same.
 
@@ -371,6 +371,24 @@ where noted.
 1. **Introduce the trait and the draw list.** `gte` calls the trait instead of
    pushing words. One backend, `tang`, wraps today's `cmd` + `SoftGpu` + `TexCache`
    unchanged. Same words, same pixels.
+
+   *Done (2026-12-15)*: `kessel-3d`'s `accel` (the trait, `Vertex` with w,
+   `Material`) and `tang` (`Tang`). demo3d and gates are byte-identical,
+   words and pictures, over eleven frames, and the parity CRC holds. Three
+   things differ from the sketch in section 3, each for a reason:
+   - **Resources come before `begin`**, and the engine names every texture
+     the frame uses first, so a backend whose GPU wants uploads ahead of the
+     scene (tang's, xa's) writes them as they come rather than holding the
+     frame's triangles back — on the RP2350 that second copy of the scene
+     is heap the game does not have.
+   - **`texture` takes a sheet reader** (`tile(t)`), not a `TextureDesc` and
+     `update`: the delta cache stays the backend's, as it was. Step 2.
+   - **The software model is still `scene3d`'s** (`SoftGpu` behind its
+     `raster` feature), so the board's build is unchanged. `display()` joins
+     the trait when the model moves into the backend.
+
+   `w` costs 4 bytes a corner in the engine's queue: about 11 KB at the soak
+   test's peak (`firmware/soak`).
 2. **Move the leaks behind it**: texture addresses, the block-order assumption,
    the CLUT nudge, the limit constants, the guard band (replaced by the minimum
    profile). Same words, same pixels.
