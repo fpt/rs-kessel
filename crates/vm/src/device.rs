@@ -1237,6 +1237,10 @@ impl Devices {
         self.scene3d.as_deref()
     }
 
+    pub fn scene3d_mut(&mut self) -> Option<&mut Scene3d> {
+        self.scene3d.as_deref_mut()
+    }
+
     /// Forget which textures the 3D GPU holds, so the next frame uploads
     /// every texture it samples. For a host whose GPU lost its memory (a
     /// board that was reset); does nothing on a 2D screen.

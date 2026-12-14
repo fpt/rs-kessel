@@ -203,9 +203,8 @@ surface instead; an older bitstream gets that anyway.
 Textured faces are drawn **perspective-correct** there (xa's `TRI` bit 6),
 which tang — and so `kessel shot` — is not: a floor's checkerboard stays
 straight instead of bending along the triangles' edges. That is the one
-place the board's picture is deliberately not the PC's. The translation
-takes each corner's 1/w from its depth, which the console defines as linear
-in 1/w, so it costs no words. `kessel send --cmd "persp off"` shows the
+place the board's picture is deliberately not the PC's. xa's backend takes
+each corner's 1/w from the engine's w, and it costs no words. `kessel send --cmd "persp off"` shows the
 affine picture, the PC's.
 
 ```text

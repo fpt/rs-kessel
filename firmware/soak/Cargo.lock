@@ -51,6 +51,9 @@ dependencies = [
 [[package]]
 name = "kessel-xa"
 version = "0.1.0"
+dependencies = [
+ "kessel-3d",
+]
 
 [[package]]
 name = "libc"

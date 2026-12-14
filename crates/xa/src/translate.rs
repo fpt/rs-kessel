@@ -136,6 +136,7 @@ type Tiles = (u8, u8, u8, u8);
 /// One primitive of the scene, already in xa's words. Small on purpose: a
 /// frame holds one per triangle, and on the RP2350 the list is a sizeable
 /// share of the heap.
+#[derive(Clone)]
 struct Prim {
     /// Index into the frame's word buffer.
     at: u32,
@@ -158,7 +159,7 @@ pub fn translate(tang: &[u32], out: &mut Vec<u32>) -> Stats {
 /// is a set of allocations growing by doubling, every frame, on a heap the
 /// RP2350's game shares with them: kept, they reach the largest frame's size
 /// once and stay there.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Translator {
     prims_words: Vec<u32>,
     prims: Vec<Prim>,
@@ -210,8 +211,10 @@ impl Translator {
     /// Draw textured triangles perspective-correct (xa's `TRI` bit 6), which
     /// tang cannot: off by default, which is tang's affine picture.
     ///
-    /// tang's words carry no w, but they carry the console's depth, and the
-    /// console defines that as linear in 1/w: `gte` writes
+    /// Through [`crate::Xa`], q comes from the engine's w
+    /// ([`translate_q`](Self::translate_q)). Over tang's words alone there is
+    /// no w, but they carry the console's depth, and the console defines
+    /// that as linear in 1/w: `gte` writes
     /// `z = 65535 − near·65536 / w`. So `65535 − z` is proportional to 1/w,
     /// and normalising it per triangle the way xa's model does
     /// (`gpu_model.py`'s `tri_words`, the largest q exactly 65535) needs
@@ -221,8 +224,8 @@ impl Translator {
     ///
     /// The precision is z's: far away, where `65535 − z` is a few units, the
     /// ratio between a triangle's corners is coarse — on triangles a few
-    /// pixels across. The real source of q is `Vertex.w` in the accelerator
-    /// trait (`docs/accelerator_design.md` §11.2.1); the words stay the same.
+    /// pixels across. From w, a frame of demo3d differs from this in a few
+    /// hundred scattered pixels; the words are the same shape.
     pub fn set_perspective(&mut self, on: bool) {
         self.persp = on;
     }
@@ -233,28 +236,40 @@ impl Translator {
 
     /// Translates one frame. `out` is appended to.
     pub fn translate(&mut self, tang: &[u32], out: &mut Vec<u32>) -> Stats {
-        let Translator {
-            prims_words,
-            prims,
-            parts,
-            mode,
-            persp,
-        } = self;
-        prims_words.clear();
-        prims.clear();
-        translate_with(tang, *mode, *persp, out, prims_words, prims, parts)
+        self.translate_q(tang, None, out)
+    }
+
+    /// Translates one frame with each `TRI`'s q given, in the order the
+    /// frame's `TRI`s come, rather than derived from its depth: the q the
+    /// [`crate::Xa`] backend computed from the true w (see [`q_from_w`]).
+    /// `[0; 3]` is a triangle drawn affine. With perspective off, `qs` is
+    /// not read.
+    pub fn translate_q(
+        &mut self,
+        tang: &[u32],
+        qs: Option<&[[u16; 3]]>,
+        out: &mut Vec<u32>,
+    ) -> Stats {
+        translate_with(self, tang, qs, out)
     }
 }
 
 fn translate_with(
+    tr: &mut Translator,
     tang: &[u32],
-    mode_write: Option<Mode>,
-    persp: bool,
+    qs: Option<&[[u16; 3]]>,
     out: &mut Vec<u32>,
-    prims_words: &mut Vec<u32>,
-    prims: &mut Vec<Prim>,
-    parts: &mut Vec<usize>,
 ) -> Stats {
+    let Translator {
+        prims_words,
+        prims,
+        parts,
+        mode: mode_write,
+        persp,
+    } = tr;
+    let (mode_write, persp) = (*mode_write, *persp);
+    prims_words.clear();
+    prims.clear();
     let start = out.len();
     let mut st = Stats::default();
     let mode = mode_write.unwrap_or_default();
@@ -266,6 +281,7 @@ fn translate_with(
     // the overlay can join the scene and the scene can be split knowing what
     // comes after.
     let mut scene: Option<u32> = None; // the scene's BEGIN_SCENE word
+    let mut nth_tri = 0; // which TRI of the frame, for `qs`
     let mut bound: Option<Binding> = None;
 
     let mut i = 0;
@@ -315,8 +331,22 @@ fn translate_with(
                 };
                 i += n;
                 let at = prims_words.len();
-                let persp = persp && flags & F_TEX != 0 && flags & F_Z != 0;
-                match tri(words, flags, per, mode, persp, prims_words) {
+                let q = if persp && flags & F_TEX != 0 && flags & F_Z != 0 {
+                    match qs {
+                        Some(qs) => qs
+                            .get(nth_tri)
+                            .filter(|q| **q != [0; 3])
+                            .map(|q| q.map(u32::from)),
+                        None => {
+                            let z_at = 1 + (flags & F_GOURAUD != 0) as usize;
+                            persp_q(core::array::from_fn(|v| words[1 + v * per + z_at] & 0xFFFF))
+                        }
+                    }
+                } else {
+                    None
+                };
+                nth_tri += 1;
+                match tri(words, flags, per, mode, q, prims_words) {
                     Some((tiles, corrected)) => {
                         st.persp += corrected as u32;
                         prims.push(Prim {
@@ -387,17 +417,11 @@ fn tri(
     flags: u32,
     per: usize,
     mode: Mode,
-    persp: bool,
+    // q per vertex, when the triangle is drawn perspective-correct.
+    q: Option<[u32; 3]>,
     out: &mut Vec<u32>,
 ) -> Option<(Option<Tiles>, bool)> {
     let scale = mode.scale();
-    // q per vertex, when the triangle is drawn perspective-correct.
-    let q = if persp {
-        let z_at = 1 + (flags & F_GOURAUD != 0) as usize;
-        persp_q(core::array::from_fn(|v| words[1 + v * per + z_at] & 0xFFFF))
-    } else {
-        None
-    };
     out.push(words[0] | if q.is_some() { F_PERSP << 16 } else { 0 });
     let (mut lx, mut ly, mut hx, mut hy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for v in 0..3 {
@@ -449,12 +473,27 @@ fn persp_q(z: [u32; 3]) -> Option<[u32; 3]> {
     // ≥ 1: gte clamps z to 0..=65534.
     let r = z.map(|z| 65535 - z.min(65534));
     let max = r[0].max(r[1]).max(r[2]);
-    Some(r.map(|r| {
-        let (n, d) = (65535 * r as u64, max as u64);
-        let (q, rem) = (n / d, n % d);
-        let up = 2 * rem > d || (2 * rem == d && q & 1 == 1);
-        (q + up as u64).max(1) as u32
-    }))
+    Some(r.map(|r| q_of(65535 * r as u64, max as u64)))
+}
+
+/// xa's q for a triangle's three w: `q = max(1, round(65535 · w_min / w))`,
+/// which is `gpu_model.py`'s `round(65535 · (1/w) / max(1/w))` in integers
+/// (half to even, as Python rounds). `[0; 3]`, affine, when the three are
+/// equal and perspective would change nothing.
+pub fn q_from_w(w: [u32; 3]) -> [u16; 3] {
+    if w[0] == w[1] && w[1] == w[2] {
+        return [0; 3];
+    }
+    let w = w.map(|w| w.max(1) as u64);
+    let min = w[0].min(w[1]).min(w[2]);
+    w.map(|w| q_of(65535 * min, w) as u16)
+}
+
+/// `max(1, round(n / d))`, half to even.
+fn q_of(n: u64, d: u64) -> u32 {
+    let (q, rem) = (n / d, n % d);
+    let up = 2 * rem > d || (2 * rem == d && q & 1 == 1);
+    (q + up as u64).max(1) as u32
 }
 
 fn clamp_tiles(mode: Mode, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<Tiles> {

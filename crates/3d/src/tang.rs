@@ -56,8 +56,14 @@ impl Default for Tang {
 
 impl Tang {
     pub fn new() -> Self {
+        Self::with_capacity(WORDS_RESERVE)
+    }
+
+    /// Room for `words` words of a frame, reserved now. A host that wraps
+    /// this encoder reserves for its own largest frame; 0 holds nothing.
+    pub fn with_capacity(words: usize) -> Self {
         Tang {
-            words: Vec::with_capacity(WORDS_RESERVE),
+            words: Vec::with_capacity(words),
             cache: TexCache::default(),
             rgb: [0; 256],
             clut: [0; 256],
