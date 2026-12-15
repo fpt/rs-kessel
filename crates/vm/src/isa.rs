@@ -67,6 +67,7 @@ pub enum Op {
 
 impl Op {
     /// Decode a byte into an opcode, or `None` for an illegal encoding.
+    #[inline(always)]
     pub fn from_byte(b: u8) -> Option<Op> {
         use Op::*;
         Some(match b {
