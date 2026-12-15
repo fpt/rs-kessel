@@ -207,6 +207,12 @@ place the board's picture is deliberately not the PC's. xa's backend takes
 each corner's 1/w from the engine's w, and it costs no words. `kessel send --cmd "persp off"` shows the
 affine picture, the PC's.
 
+The board shows a frame per VSYNC, so a scene it could draw faster than
+60 Hz reads 60 in `game`. `kessel send --cmd "vsync off"` runs frames back to
+back and leaves out each frame's `SWAP` (which waits for the display), so
+`fps` is the board's own rate; the HDMI picture stands still meanwhile.
+`vsync 60` shows every sixtieth frame, and `vsync on` goes back.
+
 ```text
 make firmware-flash                 # once: a Pico 2 held in BOOTSEL
 kessel send games/gates.lua         # compile here, run there
