@@ -671,6 +671,12 @@ command, fault registers, USB endpoint state and its last events — lives in
 command prints it. The LED is the main loop's heartbeat, not the game's
 state: blinking means the core is alive.
 
+The frame's hot functions — the interpreter loop, `Gte::draw`, each
+triangle's path through `Tang` and `Xa` — run from SRAM (`link.x`'s
+`.ramtext`, copied at reset): from flash they share a 16 KB XIP cache with
+everything else. Each costs heap, so the list is measured, not grown by
+habit, and `firmware/soak`'s `HEAP_SIZE` moves with it.
+
 `kessel-vm` builds without `std` for this: default features off, it is
 `vm`, `isa`, `device` and `scene3d` over `alloc` (`prelude.rs`), and
 `kessel-audio` without `std` is `AudioEvent` alone. The `raster` feature (on

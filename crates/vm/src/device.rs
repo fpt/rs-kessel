@@ -872,6 +872,11 @@ impl Devices {
 
     /// Write a device register (`DEO`). `mem` is the VM's main memory, needed by
     /// the sprite blitter which reads tile data from it.
+    ///
+    /// Never inlined: inlined into the interpreter's loop (at opt-level 3
+    /// it was, with all of draw3d behind it) it turned the loop into 17 KB
+    /// whose registers serve the devices rather than the stack machine.
+    #[inline(never)]
     pub fn write(&mut self, port: u8, val: u16, mem: &[u8]) {
         let dev = port >> 4;
         let reg = port & 0x0f;

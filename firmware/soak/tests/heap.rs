@@ -28,8 +28,10 @@ use kessel_vm::device::VideoMode;
 use kessel_vm::vm::{cap, Vm};
 use kessel_xa::Xa;
 
-/// The board's heap, as `game` reports it (`heap.size`).
-const HEAP_SIZE: usize = 448_584;
+/// The board's heap, as `game` reports it (`heap.size`): SRAM less `.bss`,
+/// the stack and `link.x`'s `.ramtext`, so a hot function moved to SRAM
+/// comes out of this.
+const HEAP_SIZE: usize = 426_112;
 /// What a frame may still allocate at the worst moment.
 const HEADROOM: usize = 32 * 1024;
 

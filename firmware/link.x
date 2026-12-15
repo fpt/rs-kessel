@@ -40,6 +40,38 @@ SECTIONS
     ASSERT(ADDR(.start_block) + SIZEOF(.start_block) <= ORIGIN(FLASH) + 4096,
            "the IMAGE_DEF block must lie in the first 4 KB of flash")
 
+    /* The diagnostic record (src/diag.rs): first in RAM so its address does
+     * not move between builds, and never cleared, so it outlives a watchdog
+     * reset and the next boot can report what the last one died of. */
+    .uninit (NOLOAD) : ALIGN(8)
+    {
+        KEEP(*(.uninit .uninit.*));
+        . = ALIGN(8);
+    } > RAM
+
+    /* The frame's hot functions, run from SRAM: the interpreter's loop,
+     * draw3d, and each triangle's way to the GPU. From flash they share a
+     * 16 KB XIP cache with everything else; the board measured all of
+     * kessel-vm, -3d and -xa in SRAM (43 KB) at draw3d -13..-20% and
+     * the VM -5..-33%, and these are the functions behind that, at half
+     * the heap. Named by their mangled section's stable tail; one that
+     * stops matching just runs from flash again. Copied at reset like
+     * .data. Before .text, because a section goes to the first rule that
+     * matches it; after .uninit, which must stay at the start of RAM. */
+    .ramtext : ALIGN(4)
+    {
+        __sramtext = .;
+        *(.text.*2Vm10run_vector)
+        *(.text.*3Gte4draw)
+        *(.text.*4Mat33mul .text.*4Mat35euler .text.*8MeshView6vertex)
+        *(.text.*4Tang*Accelerator3tri)
+        *(.text.*2Xa*Accelerator3tri .text.*2Xa*Accelerator3end)
+        *(.text.*9translate10emit_scene .text.*4hstx4pack)
+        . = ALIGN(4);
+        __eramtext = .;
+    } > RAM AT > FLASH
+    __siramtext = LOADADDR(.ramtext);
+
     .text : ALIGN(4)
     {
         *(.text .text.*);
@@ -50,15 +82,6 @@ SECTIONS
         *(.rodata .rodata.*);
         . = ALIGN(4);
     } > FLASH
-
-    /* The diagnostic record (src/diag.rs): first in RAM so its address does
-     * not move between builds, and never cleared, so it outlives a watchdog
-     * reset and the next boot can report what the last one died of. */
-    .uninit (NOLOAD) : ALIGN(8)
-    {
-        KEEP(*(.uninit .uninit.*));
-        . = ALIGN(8);
-    } > RAM
 
     .data : ALIGN(4)
     {
