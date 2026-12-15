@@ -237,6 +237,10 @@ impl Gte {
     /// Transform, light, clip and queue one mesh at `pos` with orientation
     /// `rot = (yaw, pitch, roll)`. `palette` resolves an untextured face's
     /// colour index.
+    ///
+    /// Never inlined, so it stays one function a host can place: the
+    /// firmware runs it from SRAM (`firmware/link.x`).
+    #[inline(never)]
     pub fn draw(
         &mut self,
         bytes: &[u8],

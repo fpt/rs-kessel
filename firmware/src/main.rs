@@ -87,6 +87,9 @@ extern "C" {
     static mut __sdata: u32;
     static mut __edata: u32;
     static __sidata: u32;
+    static mut __sramtext: u32;
+    static mut __eramtext: u32;
+    static __siramtext: u32;
     static mut __sbss: u32;
     static mut __ebss: u32;
     static __heap_end: u32;
@@ -117,6 +120,15 @@ pub unsafe extern "C" fn reset() {
         dst = dst.add(1);
         src = src.add(1);
     }
+    // The hot code (link.x's .ramtext), before anything can call it.
+    let mut src = &raw const __siramtext;
+    let mut dst = &raw mut __sramtext;
+    while dst < &raw mut __eramtext {
+        write_volatile(dst, read_volatile(src));
+        dst = dst.add(1);
+        src = src.add(1);
+    }
+    asm!("dsb", "isb", options(nostack, preserves_flags));
     let mut dst = &raw mut __sbss;
     while dst < &raw mut __ebss {
         write_volatile(dst, 0);
