@@ -26,6 +26,9 @@
 //! surface [vga|qvga] the surface xa draws on: QVGA (320×240, doubled to
 //!                    HDMI) by default where `CAPS` has it, VGA (640×480)
 //! persp [on|off]     perspective-correct textures (on by default)
+//! vsync [on|off|<n>] a frame per VSYNC, shown (on, the default); or back to
+//!                    back, never shown (off) or every nth shown: the
+//!                    board's own rate, past the display's 60 Hz
 //! game               the game's state and its last frame's numbers
 //! diag [log]         why the board last reset (fault, panic or hang), with
 //!                    the USB state and events before it; `log` adds this
@@ -308,6 +311,19 @@ impl Bridge {
                 let on = self.app.persp;
                 out!(self, "{{\"ok\":true,\"persp\":{on}}}\n");
             }
+            "vsync" => {
+                match arg {
+                    None => {}
+                    Some("on") => self.app.swap_every = 1,
+                    Some("off") => self.app.swap_every = 0,
+                    Some(n) => match n.parse::<u32>() {
+                        Ok(n) if n >= 1 => self.app.swap_every = n,
+                        _ => return self.error("vsync: on | off | <frames between swaps>"),
+                    },
+                }
+                let n = self.app.swap_every;
+                out!(self, "{{\"ok\":true,\"vsync\":{n}}}\n");
+            }
             "surface" => {
                 use kessel_xa::Mode;
                 match arg {
@@ -385,8 +401,14 @@ impl Bridge {
         let a = &self.app;
         let s = a.last;
         let err = a.error.clone().unwrap_or_default();
-        let (name, running, frame, fps, input) =
-            (a.name.clone(), a.running, a.frame, a.fps, a.input);
+        let (name, running, frame, fps, input, vsync) = (
+            a.name.clone(),
+            a.running,
+            a.frame,
+            a.fps,
+            a.input,
+            a.swap_every,
+        );
         let surface = if a.surface() == kessel_xa::Mode::Qvga {
             "qvga"
         } else {
@@ -395,7 +417,7 @@ impl Bridge {
         out!(
             self,
             "{{\"ok\":true,\"game\":\"{name}\",\"running\":{running},\"frame\":{frame},\"fps\":{fps},\"buttons\":{input},\
-\"surface\":\"{surface}\",\"error\":\"{}\",\"last\":{{\"tang_words\":{},\"words\":{},\"tris\":{},\"rects\":{},\"scenes\":{},\"guard_dropped\":{},\"persp\":{},\
+\"surface\":\"{surface}\",\"vsync\":{vsync},\"error\":\"{}\",\"last\":{{\"tang_words\":{},\"words\":{},\"tris\":{},\"rects\":{},\"scenes\":{},\"guard_dropped\":{},\"persp\":{},\
 \"packets\":{},\"waits\":{},\"max_words\":{},\"run_us\":{},\"send_us\":{},\
 \"timing\":{{\"draws\":{},\"draw_us\":{},\"submit_us\":{},\"overlay_us\":{},\"end_us\":{}}}}},\"heap\":{{\"used\":{used},\"peak\":{peak},\"size\":{size}}}}}\n",
             json_escape(&err),

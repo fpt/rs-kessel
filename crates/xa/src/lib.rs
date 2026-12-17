@@ -37,7 +37,9 @@ pub mod regs;
 mod translate;
 
 pub use backend::Xa;
-pub use translate::{q_from_w, translate, Stats, Translator, GUARD_X, GUARD_Y, TEX_OFFSET};
+pub use translate::{
+    q_from_w, translate, Stats, Translator, GUARD_X, GUARD_Y, SWAP_WORD, TEX_OFFSET,
+};
 
 /// The surface xa draws on (specification §1, "画面のモード"). Kessel3D's
 /// screen is 320×240 either way; what differs is how many device pixels a

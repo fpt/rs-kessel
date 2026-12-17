@@ -47,6 +47,9 @@ use crate::Mode;
 // tang's opcodes (kessel-3d's `cmd`), and xa's where they differ.
 const T_FILL_RECT: u32 = 0x02;
 const SWAP: u32 = 0x03;
+/// The word that ends a frame: the GPU shows what it drew, at the display's
+/// next frame. A host that leaves it out draws without waiting for one.
+pub const SWAP_WORD: u32 = SWAP << 24;
 const UPLOAD: u32 = 0x04;
 const TRI: u32 = 0x20;
 const SET_TEX: u32 = 0x21;

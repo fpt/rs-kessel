@@ -93,6 +93,12 @@ pub struct App {
     /// Textured faces perspective-correct (`persp on|off`), which tang's
     /// picture is not. On: it costs no words on a Z-buffered face.
     pub persp: bool,
+    /// Every how many frames the GPU shows one (`vsync on|off|<n>`). 1, the
+    /// default, is a frame per VSYNC, each ending in `SWAP`, which waits for
+    /// the display: the 60 Hz cap. Anything else runs frames back to back
+    /// and leaves `SWAP` out — 0 always, n all but every nth — so the rate
+    /// is the board's own, and the HDMI picture stands still between swaps.
+    pub swap_every: u32,
 }
 
 impl App {
@@ -138,6 +144,7 @@ impl App {
             caps: 0,
             want: kessel_xa::Mode::Qvga,
             persp: true,
+            swap_every: 1,
         }
     }
 
@@ -261,7 +268,7 @@ impl App {
         }
         diag::stage(diag::S_TICK);
         let vs = edges::get(edges::VSYNC).rises;
-        if self.started && vs == self.last_vsync {
+        if self.started && self.swap_every == 1 && vs == self.last_vsync {
             return;
         }
         self.last_vsync = vs;
@@ -372,9 +379,17 @@ impl App {
         let Some(scene) = self.vm.as_ref().and_then(|vm| vm.devices.scene3d()) else {
             return Ok((0, 0));
         };
+        let mut words = scene.words();
+        let swap = match self.swap_every {
+            0 => false,
+            n => self.frame % n as u64 == 0,
+        };
+        if !swap && words.last() == Some(&kessel_xa::SWAP_WORD) {
+            words = &words[..words.len() - 1];
+        }
         link::spi_pins_on();
         let mut result = Ok(());
-        for chunk in scene.words().chunks(PACKET) {
+        for chunk in words.chunks(PACKET) {
             let (free, ok) = link::wait_free(
                 regs::GPU_FREE,
                 chunk.len() as u32 + link::HSTX_GUARD,
