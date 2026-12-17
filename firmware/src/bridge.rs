@@ -919,12 +919,14 @@ impl Bridge {
         let words = n as usize / 4;
         let pw = pw as usize;
         let packets = words.div_ceil(pw);
-        let fits = words + 2 * packets <= REP_WORDS;
         self.rep = Vec::new();
         self.rep_payload = 0;
-        if fits {
-            self.rep.reserve_exact(words + 2 * packets);
-        }
+        // Under REP_WORDS is not enough: the paused game keeps its heap, and
+        // a reservation the heap cannot give aborts — a watchdog reset
+        // instead of an answer. Either way the data is still read, so the
+        // link stays in step, and the reply says no.
+        let fits = words + 2 * packets <= REP_WORDS
+            && self.rep.try_reserve_exact(words + 2 * packets).is_ok();
         let mut chunk = vec![0u32; pw];
         let mut left = words;
         while left > 0 {
